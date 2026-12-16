@@ -420,6 +420,14 @@ fn test_gost_display_equation_auto_wrap_and_breakable_spacing() {
     assert!(wrapped_eq.contains("= \\\\"), "got: {wrapped_eq}");
     assert!(wrapped_eq.contains("\n= "), "got: {wrapped_eq}");
 
+    // Cyrillic math around \begin{cases}...\end{cases} must not panic on UTF-8 boundaries
+    assert!(!crate::math::has_top_level_linebreak(
+        r"P_{\text{прием}} = \begin{cases} 1 \\ 2 \end{cases}"
+    ));
+    assert!(crate::math::has_top_level_linebreak(
+        r"P_{\text{прием}} = a \\ + b"
+    ));
+
     // Relation/script spacing in breakable RSA math
     let rsa_pow = "C = 117776232531006006064755686886924675223958031251942640095463419984^{65537}";
     let flow = render_breakable_math(rsa_pow);

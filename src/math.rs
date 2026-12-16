@@ -533,12 +533,12 @@ pub fn has_top_level_linebreak(expr: &str) -> bool {
     let n = bytes.len();
     let mut i = 0;
     while i < n {
-        if expr[i..].starts_with(r"\begin{") {
+        if bytes[i..].starts_with(br"\begin{") {
             env_depth += 1;
             i += 7;
             continue;
         }
-        if expr[i..].starts_with(r"\end{") {
+        if bytes[i..].starts_with(br"\end{") {
             env_depth = env_depth.saturating_sub(1);
             i += 5;
             continue;
