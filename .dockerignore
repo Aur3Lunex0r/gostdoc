@@ -1,0 +1,8 @@
+target/
+*.pdf
+*.tex
+*.aux
+*.log
+*.toc
+*.out
+.git/

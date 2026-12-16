@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+IMAGE="${GOSTDOC_IMAGE:-gostdoc:latest}"
+SELF_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd "$(dirname "$SELF_PATH")" && pwd)"
+
+# Use local compiled binary directly if GOSTDOC_LOCAL=1 and xelatex is installed
+if [[ "${GOSTDOC_LOCAL:-0}" == "1" ]] && [[ -x "$SCRIPT_DIR/target/release/gostdoc" ]]; then
+  exec "$SCRIPT_DIR/target/release/gostdoc" "$@"
+fi
+
+# `gostdoc run script.py ...` executes Python locally on host (with -B, no __pycache__)
+if [[ "${1:-}" == "run" ]]; then
+  shift
+  if [[ $# -lt 1 ]]; then
+    echo "ERROR: Укажите путь к Python-скрипту для запуска." >&2
+    exit 2
+  fi
+  exec env PYTHONDONTWRITEBYTECODE=1 "${GOSTDOC_PYTHON:-python3}" -B "$@"
+fi
+
+# Determine anchor directory: prefer the target .md file's directory if provided, else $PWD
+HOST_PWD="$(pwd)"
+ANCHOR_DIR="$HOST_PWD"
+for arg in "$@"; do
+  if [[ "$arg" == *.md ]] && [[ -f "$arg" ]]; then
+    ANCHOR_DIR="$(cd "$(dirname "$arg")" && pwd)"
+    break
+  fi
+done
+
+# Walk up to .obsidian vault root if inside one
+MOUNT_ROOT="$ANCHOR_DIR"
+CUR="$ANCHOR_DIR"
+while [[ "$CUR" != "/" ]]; do
+  if [[ -d "$CUR/.obsidian" ]]; then
+    MOUNT_ROOT="$CUR"
+    break
+  fi
+  CUR="$(dirname "$CUR")"
+done
+
+VOL_ARGS=()
+if [[ "$MOUNT_ROOT" != "/" ]]; then
+  VOL_ARGS+=(-v "$MOUNT_ROOT:$MOUNT_ROOT")
+fi
+if [[ "$HOST_PWD" != "/" && "$HOST_PWD" != "$MOUNT_ROOT" && "$HOST_PWD" != "$MOUNT_ROOT/"* ]]; then
+  VOL_ARGS+=(-v "$HOST_PWD:$HOST_PWD")
+fi
+
+DOCKER_CMD=(docker)
+if ! docker info >/dev/null 2>&1; then
+  DOCKER_CMD=(sudo docker)
+fi
+
+RUN_UID="${SUDO_UID:-$(id -u)}"
+RUN_GID="${SUDO_GID:-$(id -g)}"
+
+exec "${DOCKER_CMD[@]}" run --rm \
+  --user "${RUN_UID}:${RUN_GID}" \
+  -e HOME=/tmp \
+  "${VOL_ARGS[@]}" \
+  -w "$HOST_PWD" \
+  "$IMAGE" "$@"

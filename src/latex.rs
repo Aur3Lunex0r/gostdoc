@@ -1,0 +1,1411 @@
+use once_cell::sync::Lazy;
+use regex::Regex;
+use std::path::Path;
+
+use crate::frontmatter::Frontmatter;
+use crate::math::{
+    contains_long_number, has_alignment_env, has_top_level_linebreak, prepare_latex_math,
+    render_breakable_math,
+};
+use crate::parser::{
+    find_obsidian_image, get_image_size_cm, parse_alignments, parse_width_cm, split_md_row, Block,
+    ColAlign,
+};
+use crate::refs::{is_structural_h1, RefRegistry};
+use crate::typography::{
+    normalize_quotes_across_inline, polish_gost_prose, LONG_NUM_MIN, LONG_TOKEN_MIN, MINUS, NBSP,
+    RU_UNITS_ALT,
+};
+use crate::Result;
+
+/// Escapes plain text for XeLaTeX while preserving ГОСТ NBSP (`~`) and Unicode minus.
+pub fn escape_latex_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str(r"\textbackslash{}"),
+            '{' => out.push_str(r"\{"),
+            '}' => out.push_str(r"\}"),
+            '$' => out.push_str(r"\$"),
+            '&' => out.push_str(r"\&"),
+            '#' => out.push_str(r"\#"),
+            '%' => out.push_str(r"\%"),
+            '_' => out.push_str(r"\_"),
+            '^' => out.push_str(r"\textasciicircum{}"),
+            '~' => out.push_str(r"\textasciitilde{}"),
+            c if c == NBSP => out.push('~'),
+            c if c == MINUS => out.push_str(r"\ensuremath{-}"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Escapes text and inserts `\allowbreak{}` inside ultra-long unbroken tokens (>= 40 chars)
+/// or >= 16-digit numbers so they never overflow margins in justified prose or tables.
+fn escape_latex_breakable(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut token = String::new();
+
+    let flush_token = |tok: &str, dst: &mut String| {
+        if tok.is_empty() {
+            return;
+        }
+        let char_count = tok.chars().count();
+        let all_digits = char_count >= LONG_NUM_MIN && tok.chars().all(|c| c.is_ascii_digit());
+        if char_count >= LONG_TOKEN_MIN || all_digits {
+            for (idx, ch) in tok.chars().enumerate() {
+                if idx > 0 {
+                    dst.push_str(r"\allowbreak{}");
+                }
+                let mut buf = [0u8; 4];
+                dst.push_str(&escape_latex_text(ch.encode_utf8(&mut buf)));
+            }
+        } else {
+            dst.push_str(&escape_latex_text(tok));
+        }
+    };
+
+    for ch in s.chars() {
+        if ch.is_whitespace() && ch != NBSP {
+            flush_token(&token, &mut out);
+            token.clear();
+            out.push(ch);
+        } else if ch == NBSP {
+            flush_token(&token, &mut out);
+            token.clear();
+            out.push('~');
+        } else {
+            token.push(ch);
+        }
+    }
+    flush_token(&token, &mut out);
+    out
+}
+
+/// Escapes a URL for `\href{URL}{...}` (escapes `#`, `%`, `{`, `}`).
+fn escape_href_url(url: &str) -> String {
+    let mut out = String::with_capacity(url.len() + 8);
+    for ch in url.chars() {
+        match ch {
+            '#' => out.push_str(r"\#"),
+            '%' => out.push_str(r"\%"),
+            '{' => out.push_str(r"\{"),
+            '}' => out.push_str(r"\}"),
+            '\\' => out.push_str(r"/"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn cap_first(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+    }
+}
+
+static BARE_URL_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"https?://[^\s<>]+").unwrap());
+
+static EQ_EXPL_PAREN_RX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?P<pre>(?:формул[а-яё]*|уравнени[а-яё]*|выражени[а-яё]*)\s+)?\(@eq:(?P<key>[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)*)\)").unwrap()
+});
+static EQ_EXPL_BARE_RX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?P<pre>(?:формул[а-яё]*|уравнени[а-яё]*|выражени[а-яё]*)\s+)?@eq:(?P<key>[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)*)").unwrap()
+});
+static FIG_EXPL_RX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?P<pre>(?:рисун(?:ок|к[а-яё]*)|рис\.)\s+)?@fig:(?P<key>[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)*)").unwrap()
+});
+static TBL_EXPL_RX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?P<pre>(?:таблиц[а-яё]*|табл\.)\s+)?@tbl:(?P<key>[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)*)").unwrap()
+});
+static SEC_EXPL_RX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?P<pre>(?:раздел[а-яё]*|подраздел[а-яё]*|п\.)\s+)?@sec:(?P<key>[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)*)").unwrap()
+});
+static APP_EXPL_RX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?P<pre>(?:приложени[а-яё]*|прил\.)\s+)?@app:(?P<key>[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)*)").unwrap()
+});
+static BIB_EXPL_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"\[(@[^\]]+)\]").unwrap());
+static BIB_COMMA_LIST_RX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^@[A-Za-z0-9_:-]+(?:\s*,\s*@[A-Za-z0-9_:-]+)+$").unwrap());
+static BIB_ONE_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"^@([A-Za-z0-9_:-]+)(.*)$").unwrap());
+
+static PLAIN_FIG_RX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)\b(?P<pre>(?:рисун(?:ок|к[а-яё]*)|рис\.)\s+)(?P<num>[А-ЯЁA-Z]\.\d+|\d+(?:\.\d+)?)\b").unwrap()
+});
+static PLAIN_TBL_RX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)\b(?P<pre>(?:таблиц[а-яё]*|табл\.)\s+)(?P<num>[А-ЯЁA-Z]\.\d+|\d+(?:\.\d+)?)\b").unwrap()
+});
+static PLAIN_SEC_RX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)\b(?P<pre>(?:раздел[а-яё]*|подраздел[а-яё]*|п\.)\s+)(?P<num>\d+(?:\.\d+)*)\b").unwrap()
+});
+static PLAIN_APP_RX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)\b(?P<pre>(?:приложени[а-яё]*|прил\.)\s+)(?P<num>[А-ЯЁA-Z])\b").unwrap()
+});
+static PLAIN_EQ_RX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)\b(?P<pre>(?:формул[а-яё]*|уравнени[а-яё]*|выражени[а-яё]*)\s+)\((?P<num1>[А-ЯЁA-Z]\.\d+|\d+(?:\.\d+)?)\)(?:(?P<sep>\s*[–\-]\s*)\((?P<num2>[А-ЯЁA-Z]\.\d+|\d+(?:\.\d+)?)\))?").unwrap()
+});
+static PLAIN_BIB_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"\[(\d[^\]]*)\]").unwrap());
+static PLAIN_BIB_VALID_RX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)^\d+(?:\s*[–\-]\s*\d+)?(?:\s*,\s*(?:(?:с\.|стр\.|разд\.|п\.|гл\.)[^;,\]]+|\d+(?:\s*[–\-]\s*\d+)?))*(?:\s*;\s*\d+(?:\s*[–\-]\s*\d+)?(?:\s*,\s*(?:(?:с\.|стр\.|разд\.|п\.|гл\.)[^;,\]]+|\d+(?:\s*[–\-]\s*\d+)?))*)*$").unwrap()
+});
+static PLAIN_BIB_LOC_RX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)^(\s*[\d,\s–\-]+)(,\s*(?:с\.|стр\.|разд\.|п\.|гл\.).*)$").unwrap()
+});
+static DIGITS_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"\d+").unwrap());
+
+static INLINE_TOK_RX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(`[^`\n]+`)|(\$[^$\n]+\$)|(\[[^\]]+\]\((?:[^()\s]|\([^()\s]*\))+\))|(\[\^[A-Za-z0-9_-]+\])|(\*\*[^*\n]+\*\*)|(\*[^*\n]+\*)",
+    )
+    .unwrap()
+});
+static MD_LINK_FULL_RX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)$").unwrap());
+static HEADING_UPPER_TOK_RX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(`[^`\n]+`|\$[^$\n]+\$)").unwrap());
+
+fn polish_and_link_plain(
+    plain: &str,
+    refs: Option<&RefRegistry>,
+    do_polish: bool,
+    auto_link: bool,
+    link_urls: bool,
+    bind_preps: bool,
+) -> String {
+    if plain.is_empty() {
+        return String::new();
+    }
+
+    let mut links: Vec<String> = Vec::new();
+    let stash = |code: String, links: &mut Vec<String>| -> String {
+        let idx = links.len();
+        links.push(code);
+        format!("\x00LNK{idx}\x00")
+    };
+
+    let fmt_disp = |txt: &str| -> String {
+        let t = if do_polish {
+            polish_gost_prose(txt, bind_preps)
+        } else {
+            txt.to_string()
+        };
+        escape_latex_breakable(&t)
+    };
+
+    let make_link = |lbl: Option<&String>, disp: &str, links: &mut Vec<String>| -> String {
+        let esc = fmt_disp(disp);
+        if let Some(l) = lbl {
+            stash(format!(r"\hyperref[{l}]{{{esc}}}"), links)
+        } else {
+            stash(esc, links)
+        }
+    };
+
+    let mut cur = plain.to_string();
+
+    // 0. Bare http(s):// URLs
+    if link_urls && (cur.contains("http://") || cur.contains("https://")) {
+        let mut out = String::with_capacity(cur.len());
+        let mut last = 0;
+        for m in BARE_URL_RX.find_iter(&cur) {
+            out.push_str(&cur[last..m.start()]);
+            let mut raw_url = m.as_str().to_string();
+            let mut trail = String::new();
+            while let Some(last_ch) = raw_url.chars().last() {
+                if matches!(last_ch, '.' | ',' | ';' | ':' | '!' | '?' | '»' | '"' | '\'') {
+                    raw_url.pop();
+                    trail.insert(0, last_ch);
+                } else {
+                    break;
+                }
+            }
+            while raw_url.ends_with(')')
+                && raw_url.matches('(').count() < raw_url.matches(')').count()
+            {
+                raw_url.pop();
+                trail.insert(0, ')');
+            }
+            while raw_url.ends_with(']')
+                && raw_url.matches('[').count() < raw_url.matches(']').count()
+            {
+                raw_url.pop();
+                trail.insert(0, ']');
+            }
+            if raw_url.is_empty() || raw_url == "http://" || raw_url == "https://" {
+                out.push_str(m.as_str());
+            } else {
+                let href = escape_href_url(&raw_url);
+                let mut url_disp = String::with_capacity(raw_url.len() + 32);
+                for ch in raw_url.chars() {
+                    let mut buf = [0u8; 4];
+                    url_disp.push_str(&escape_latex_text(ch.encode_utf8(&mut buf)));
+                    if matches!(ch, '/' | '?' | '&' | '=' | '-' | '_' | '.') {
+                        url_disp.push_str(r"\allowbreak{}");
+                    }
+                }
+                let token = stash(format!(r"\href{{{href}}}{{{url_disp}}}"), &mut links);
+                out.push_str(&token);
+                out.push_str(&trail);
+            }
+            last = m.end();
+        }
+        out.push_str(&cur[last..]);
+        cur = out;
+    }
+
+    if let Some(r) = refs {
+        // 1. Explicit GOST-MD cross-references
+        for eq_rx in [&*EQ_EXPL_PAREN_RX, &*EQ_EXPL_BARE_RX] {
+            let mut out = String::with_capacity(cur.len());
+            let mut last = 0;
+            for caps in eq_rx.captures_iter(&cur) {
+                let m = caps.get(0).unwrap();
+                out.push_str(&cur[last..m.start()]);
+                let pre = caps.name("pre").map(|x| x.as_str()).unwrap_or("");
+                let key = &caps["key"];
+                if let Some(val) = r.eq.get(key) {
+                    let lbl = r.lbl_eq.get(key);
+                    out.push_str(&make_link(lbl, &format!("{pre}{val}"), &mut links));
+                } else {
+                    out.push_str(m.as_str());
+                }
+                last = m.end();
+            }
+            out.push_str(&cur[last..]);
+            cur = out;
+        }
+
+        let expl_specs: [(&str, &Regex); 4] = [
+            ("fig", &FIG_EXPL_RX),
+            ("tbl", &TBL_EXPL_RX),
+            ("sec", &SEC_EXPL_RX),
+            ("app", &APP_EXPL_RX),
+        ];
+        for (kind, rx) in expl_specs {
+            let mut out = String::with_capacity(cur.len());
+            let mut last = 0;
+            for caps in rx.captures_iter(&cur) {
+                let m = caps.get(0).unwrap();
+                out.push_str(&cur[last..m.start()]);
+                let pre = caps.name("pre").map(|x| x.as_str()).unwrap_or("");
+                let key = &caps["key"];
+                if let Some(val) = r.lookup_value(kind, key) {
+                    let lbl = r.lookup_label(kind, key);
+                    out.push_str(&make_link(lbl, &format!("{pre}{val}"), &mut links));
+                } else {
+                    out.push_str(m.as_str());
+                }
+                last = m.end();
+            }
+            out.push_str(&cur[last..]);
+            cur = out;
+        }
+
+        // Explicit bibliography refs [@key], [@key, с. 20], [@k1; @k2]
+        {
+            let mut out = String::with_capacity(cur.len());
+            let mut last = 0;
+            for caps in BIB_EXPL_RX.captures_iter(&cur) {
+                let m = caps.get(0).unwrap();
+                out.push_str(&cur[last..m.start()]);
+                let inner = &caps[1];
+                let mut rendered_groups = Vec::new();
+                for grp in inner.split(';') {
+                    let g = grp.trim();
+                    if g.is_empty() {
+                        continue;
+                    }
+                    if BIB_COMMA_LIST_RX.is_match(g) {
+                        let sub: Vec<String> = g
+                            .split(',')
+                            .map(|k_raw| {
+                                let k = k_raw.trim().trim_start_matches('@');
+                                let num = r.bib.get(k).map(|s| s.as_str()).unwrap_or(k);
+                                let esc = escape_latex_text(num);
+                                if let Some(lbl) = r.lbl_bib.get(k) {
+                                    format!(r"\hyperref[{lbl}]{{{esc}}}")
+                                } else {
+                                    esc
+                                }
+                            })
+                            .collect();
+                        rendered_groups.push(sub.join(", "));
+                    } else if let Some(mc) = BIB_ONE_RX.captures(g) {
+                        let k = &mc[1];
+                        let tail_raw = &mc[2];
+                        let num = r.bib.get(k).map(|s| s.as_str()).unwrap_or(k);
+                        let esc = escape_latex_text(num);
+                        let head = if let Some(lbl) = r.lbl_bib.get(k) {
+                            format!(r"\hyperref[{lbl}]{{{esc}}}")
+                        } else {
+                            esc
+                        };
+                        let tail = if tail_raw.is_empty() {
+                            String::new()
+                        } else {
+                            fmt_disp(tail_raw)
+                        };
+                        rendered_groups.push(format!("{head}{tail}"));
+                    } else {
+                        rendered_groups.push(fmt_disp(g));
+                    }
+                }
+                let joined = format!("[{}]", rendered_groups.join("; "));
+                out.push_str(&stash(joined, &mut links));
+                last = m.end();
+            }
+            out.push_str(&cur[last..]);
+            cur = out;
+        }
+
+        // 2. Plain-text automatic cross-reference linking
+        if auto_link {
+            let plain_specs: [(&str, &Regex); 4] = [
+                ("fig", &PLAIN_FIG_RX),
+                ("tbl", &PLAIN_TBL_RX),
+                ("sec", &PLAIN_SEC_RX),
+                ("app", &PLAIN_APP_RX),
+            ];
+            for (kind, rx) in plain_specs {
+                let mut out = String::with_capacity(cur.len());
+                let mut last = 0;
+                for caps in rx.captures_iter(&cur) {
+                    let m = caps.get(0).unwrap();
+                    out.push_str(&cur[last..m.start()]);
+                    let num = &caps["num"];
+                    if let Some(lbl) = r.lookup_num_label(kind, num) {
+                        out.push_str(&make_link(Some(lbl), m.as_str(), &mut links));
+                    } else {
+                        out.push_str(m.as_str());
+                    }
+                    last = m.end();
+                }
+                out.push_str(&cur[last..]);
+                cur = out;
+            }
+
+            if !r.num_lbl_eq.is_empty() {
+                let mut out = String::with_capacity(cur.len());
+                let mut last = 0;
+                for caps in PLAIN_EQ_RX.captures_iter(&cur) {
+                    let m = caps.get(0).unwrap();
+                    out.push_str(&cur[last..m.start()]);
+                    let pre = &caps["pre"];
+                    let num1 = &caps["num1"];
+                    if let Some(lbl1) = r.lookup_num_label("eq", num1) {
+                        if let Some(num2_m) = caps.name("num2") {
+                            let sep = caps.name("sep").map(|x| x.as_str()).unwrap_or("–");
+                            let num2 = num2_m.as_str();
+                            let p1 = format!(r"\hyperref[{lbl1}]{{{}}}", fmt_disp(&format!("{pre}({num1})")));
+                            let p2 = if let Some(lbl2) = r.lookup_num_label("eq", num2) {
+                                format!(r"\hyperref[{lbl2}]{{{}}}", fmt_disp(&format!("({num2})")))
+                            } else {
+                                fmt_disp(&format!("({num2})"))
+                            };
+                            out.push_str(&stash(format!("{p1}{}{p2}", fmt_disp(sep)), &mut links));
+                        } else {
+                            out.push_str(&make_link(Some(lbl1), m.as_str(), &mut links));
+                        }
+                    } else {
+                        out.push_str(m.as_str());
+                    }
+                    last = m.end();
+                }
+                out.push_str(&cur[last..]);
+                cur = out;
+            }
+
+            if !r.num_lbl_bib.is_empty() {
+                let mut out = String::with_capacity(cur.len());
+                let mut last = 0;
+                for caps in PLAIN_BIB_RX.captures_iter(&cur) {
+                    let m = caps.get(0).unwrap();
+                    out.push_str(&cur[last..m.start()]);
+                    let inner = &caps[1];
+                    if !PLAIN_BIB_VALID_RX.is_match(inner.trim()) {
+                        out.push_str(m.as_str());
+                        last = m.end();
+                        continue;
+                    }
+                    let mut found_any = false;
+                    let mut out_semi = Vec::new();
+                    for sp in inner.split(';') {
+                        if let Some(lm) = PLAIN_BIB_LOC_RX.captures(sp) {
+                            let nums_part = lm[1].trim();
+                            let loc_part = &lm[2];
+                            let linked_nums = DIGITS_RX
+                                .replace_all(nums_part, |dc: &regex::Captures| {
+                                    let ns = &dc[0];
+                                    if let Some(lbl) = r.num_lbl_bib.get(ns) {
+                                        found_any = true;
+                                        format!(r"\hyperref[{lbl}]{{{ns}}}")
+                                    } else {
+                                        ns.to_string()
+                                    }
+                                })
+                                .into_owned();
+                            out_semi.push(format!("{linked_nums}{}", fmt_disp(loc_part)));
+                        } else {
+                            let linked_nums = DIGITS_RX
+                                .replace_all(sp.trim(), |dc: &regex::Captures| {
+                                    let ns = &dc[0];
+                                    if let Some(lbl) = r.num_lbl_bib.get(ns) {
+                                        found_any = true;
+                                        format!(r"\hyperref[{lbl}]{{{ns}}}")
+                                    } else {
+                                        ns.to_string()
+                                    }
+                                })
+                                .into_owned();
+                            out_semi.push(linked_nums);
+                        }
+                    }
+                    if found_any {
+                        out.push_str(&stash(format!("[{}]", out_semi.join("; ")), &mut links));
+                    } else {
+                        out.push_str(m.as_str());
+                    }
+                    last = m.end();
+                }
+                out.push_str(&cur[last..]);
+                cur = out;
+            }
+        }
+    }
+
+    if do_polish {
+        cur = polish_gost_prose(&cur, bind_preps);
+    }
+    cur = escape_latex_breakable(&cur);
+    for (idx, val) in links.iter().enumerate() {
+        cur = cur.replace(&format!("\x00LNK{idx}\x00"), val);
+    }
+    cur
+}
+
+/// Converts inline Obsidian Markdown (code, LaTeX math, links, footnotes, bold, italic, refs) to XeLaTeX.
+pub fn render_inline(
+    raw_text: &str,
+    refs: Option<&RefRegistry>,
+    do_polish: bool,
+    auto_link: bool,
+    link_urls: bool,
+    bind_preps: bool,
+) -> String {
+    let text = if do_polish {
+        normalize_quotes_across_inline(raw_text)
+    } else {
+        raw_text.to_string()
+    };
+
+    let mut parts = String::with_capacity(text.len() + 16);
+    let mut pos = 0;
+
+    for m in INLINE_TOK_RX.find_iter(&text) {
+        if m.start() > pos {
+            parts.push_str(&polish_and_link_plain(
+                &text[pos..m.start()],
+                refs,
+                do_polish,
+                auto_link,
+                link_urls,
+                bind_preps,
+            ));
+        }
+        let tok = m.as_str();
+        if tok.starts_with('`') && tok.ends_with('`') && tok.len() >= 2 {
+            let inner = escape_latex_breakable(&tok[1..tok.len() - 1]);
+            parts.push_str(&format!(r"{{\ttfamily\fontsize{{12pt}}{{14pt}}\selectfont {inner}}}"));
+        } else if tok.starts_with('$') && tok.ends_with('$') && tok.len() >= 2 {
+            parts.push_str(&render_breakable_math(&tok[1..tok.len() - 1]));
+        } else if tok.starts_with("[^") && tok.ends_with(']') {
+            let fn_id = &tok[2..tok.len() - 1];
+            if let Some(fn_text) = refs.and_then(|r| r.footnotes.get(fn_id)) {
+                let body = render_inline(fn_text, refs, do_polish, false, true, false);
+                parts.push_str(&format!(r"\footnote{{{body}}}"));
+            } else {
+                parts.push_str(&escape_latex_text(tok));
+            }
+        } else if tok.starts_with('[') {
+            if let Some(caps) = MD_LINK_FULL_RX.captures(tok) {
+                let lbl = render_inline(&caps[1], None, do_polish, false, false, bind_preps);
+                let url = escape_href_url(&caps[2]);
+                parts.push_str(&format!(r"\href{{{url}}}{{{lbl}}}"));
+            } else {
+                parts.push_str(&escape_latex_text(tok));
+            }
+        } else if tok.starts_with("**") && tok.ends_with("**") && tok.len() >= 4 {
+            let inner = render_inline(
+                &tok[2..tok.len() - 2],
+                refs,
+                do_polish,
+                auto_link,
+                link_urls,
+                bind_preps,
+            );
+            parts.push_str(&format!(r"\textbf{{{inner}}}"));
+        } else if tok.starts_with('*') && tok.ends_with('*') && tok.len() >= 2 {
+            let inner = render_inline(
+                &tok[1..tok.len() - 1],
+                refs,
+                do_polish,
+                auto_link,
+                link_urls,
+                bind_preps,
+            );
+            parts.push_str(&format!(r"\textit{{{inner}}}"));
+        } else {
+            parts.push_str(&escape_latex_text(tok));
+        }
+        pos = m.end();
+    }
+
+    if pos < text.len() {
+        parts.push_str(&polish_and_link_plain(
+            &text[pos..],
+            refs,
+            do_polish,
+            auto_link,
+            link_urls,
+            bind_preps,
+        ));
+    }
+    parts
+}
+
+fn render_heading_upper(title: &str, refs: &RefRegistry) -> String {
+    let mut uppered = String::with_capacity(title.len());
+    let mut pos = 0;
+    for m in HEADING_UPPER_TOK_RX.find_iter(title) {
+        if m.start() > pos {
+            uppered.push_str(&title[pos..m.start()].to_uppercase());
+        }
+        uppered.push_str(m.as_str());
+        pos = m.end();
+    }
+    if pos < title.len() {
+        uppered.push_str(&title[pos..].to_uppercase());
+    }
+    render_inline(&uppered, Some(refs), true, false, false, true)
+}
+
+static VIS_MATH_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"\$[^$\n]+\$").unwrap());
+static VIS_FMT_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"[`*_~]").unwrap());
+static VIS_LINK_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"\[([^\]]+)\]\([^)]+\)").unwrap());
+static VIS_UNIT_RX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(&format!(r"(\d)\s+({RU_UNITS_ALT})")).unwrap());
+
+/// Computes proportional fractional column weights summing to 1.0 so `longtable` always
+/// fills 100% of `\linewidth` without overflowing narrow cells.
+fn compute_table_col_weights(hdr_cells: &[String], parsed_rows: &[Vec<String>]) -> Vec<f64> {
+    let ncols = hdr_cells.len();
+    if ncols == 0 {
+        return vec![1.0];
+    }
+
+    let vis_clean = |s: &str| -> String {
+        let s1 = VIS_MATH_RX.replace_all(s, "XXXX");
+        let s2 = VIS_LINK_RX.replace_all(&s1, "$1");
+        VIS_FMT_RX.replace_all(&s2, "").trim().to_string()
+    };
+
+    let max_unbreakable = |s: &str| -> usize {
+        let nb = VIS_UNIT_RX.replace_all(s, |c: &regex::Captures| format!("{}{NBSP}{}", &c[1], &c[2]));
+        nb.split(' ')
+            .filter(|t| !t.is_empty())
+            .map(|t| {
+                let len = t.chars().count();
+                if len >= LONG_TOKEN_MIN || (len >= LONG_NUM_MIN && t.chars().all(|c| c.is_ascii_digit())) {
+                    12
+                } else {
+                    len
+                }
+            })
+            .max()
+            .unwrap_or(0)
+    };
+
+    let mut raw_weights = Vec::with_capacity(ncols);
+    for j in 0..ncols {
+        let hc = vis_clean(&hdr_cells[j]);
+        let hl = hc.chars().count();
+        let h_words: Vec<&str> = hc.split_whitespace().collect();
+        let h_max_w = h_words.iter().map(|w| w.chars().count()).max().unwrap_or(0);
+        let hdr_eff = if h_words.len() > 1 {
+            (h_max_w as f64).max(hl as f64 / 2.2)
+        } else {
+            hl as f64
+        };
+
+        let mut b_lens: Vec<usize> = parsed_rows
+            .iter()
+            .filter_map(|r| r.get(j))
+            .map(|c| vis_clean(c).chars().count())
+            .collect();
+        b_lens.sort_unstable();
+        let b_p85 = if b_lens.is_empty() {
+            0
+        } else {
+            let idx = ((b_lens.len() - 1) as f64 * 0.85) as usize;
+            b_lens[idx]
+        };
+        let b_max_tok = parsed_rows
+            .iter()
+            .filter_map(|r| r.get(j))
+            .map(|c| max_unbreakable(&vis_clean(c)))
+            .max()
+            .unwrap_or(0);
+        let body_eff = (b_p85 as f64).max(b_max_tok as f64 * 1.15);
+
+        let col_max = b_lens.last().copied().unwrap_or(0).max(hl);
+        let eff = hdr_eff.max(body_eff).max(4.0);
+        // Narrow index columns like "№" get a compact weight
+        let w = if col_max <= 4 { 2.6 } else { eff.powf(0.8) };
+        raw_weights.push(w);
+    }
+
+    let sum: f64 = raw_weights.iter().sum::<f64>().max(1.0);
+    raw_weights.into_iter().map(|w| w / sum).collect()
+}
+
+static NUMBERED_H1_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"^\d+(?:\.\d+)*\s+").unwrap());
+static BIB_STRIP_1_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"^\[@?[A-Za-z0-9_:-]+\]\s*:?\s*").unwrap());
+static BIB_STRIP_2_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"^\d+\.\s+").unwrap());
+static BIB_STRIP_3_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"^\{#[A-Za-z0-9_:-]+\}\s*").unwrap());
+static BIB_STRIP_4_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s*\{#[A-Za-z0-9_:-]+\}\s*$").unwrap());
+
+fn render_blocks(
+    blocks: &[Block],
+    refs: &RefRegistry,
+    md_dir: &Path,
+    in_landscape: bool,
+    bib_emitted: &mut bool,
+) -> Result<String> {
+    let mut out = String::new();
+    let n = blocks.len();
+    let mut idx = 0;
+    let mut prev_was_bib_heading = false;
+
+    while idx < n {
+        let blk = &blocks[idx];
+        match blk {
+            Block::Toc => {
+                out.push_str(
+                    "\\clearpage\n\
+                     \\gostToc\n\n",
+                );
+                prev_was_bib_heading = false;
+            }
+
+            Block::PageBreak => {
+                out.push_str("\\clearpage\n\n");
+                prev_was_bib_heading = false;
+            }
+
+            Block::FootnoteDef { .. } => {}
+
+            Block::Heading {
+                level,
+                title,
+                label,
+                ..
+            } => {
+                let lbl_cmd = label
+                    .as_ref()
+                    .map(|l| format!("\\hypertarget{{{l}}}{{}}"))
+                    .unwrap_or_default();
+                match level {
+                    1 => {
+                        let body = render_heading_upper(title, refs);
+                        let is_num = NUMBERED_H1_RX.is_match(title.trim()) && !is_structural_h1(title);
+                        prev_was_bib_heading =
+                            title.to_uppercase().contains("СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ");
+                        if is_num {
+                            out.push_str(&format!("\\gostHOneNum{{{lbl_cmd}}}{{{body}}}\n\n"));
+                        } else {
+                            out.push_str(&format!("\\gostHOneStruct{{{lbl_cmd}}}{{{body}}}\n\n"));
+                        }
+                    }
+                    2 => {
+                        let body = render_inline(title, Some(refs), true, false, false, true);
+                        out.push_str(&format!("\\gostHTwo{{{lbl_cmd}}}{{{body}}}\n\n"));
+                        prev_was_bib_heading = false;
+                    }
+                    3 => {
+                        let body = render_inline(title, Some(refs), true, false, false, true);
+                        out.push_str(&format!("\\gostHThree{{{lbl_cmd}}}{{{body}}}\n\n"));
+                        prev_was_bib_heading = false;
+                    }
+                    _ => {
+                        let body = render_inline(title, Some(refs), true, false, false, true);
+                        out.push_str(&format!("\\gostHFour{{{lbl_cmd}}}{{{body}}}\n\n"));
+                        prev_was_bib_heading = false;
+                    }
+                }
+            }
+
+            Block::Para { text, is_where } => {
+                let rendered = render_inline(text, Some(refs), true, true, true, false);
+                if *is_where {
+                    out.push_str(&format!("{{\\noindent {rendered}\\par}}\n\n"));
+                } else {
+                    let keep_next = text.trim_end().ends_with(':')
+                        && idx + 1 < n
+                        && !matches!(blocks[idx + 1], Block::Toc | Block::PageBreak | Block::Heading { .. });
+                    if keep_next {
+                        out.push_str(&format!("{rendered}\\nopagebreak[4]\n\n"));
+                    } else {
+                        out.push_str(&format!("{rendered}\n\n"));
+                    }
+                }
+                prev_was_bib_heading = false;
+            }
+
+            Block::Where { lines } => {
+                for ln in lines {
+                    let rendered = render_inline(ln, Some(refs), true, true, true, false);
+                    out.push_str(&format!("{{\\noindent {rendered}\\par}}\n\n"));
+                }
+                prev_was_bib_heading = false;
+            }
+
+            Block::List { items } => {
+                for item in items {
+                    let rendered = render_inline(&item.text, Some(refs), true, true, true, false);
+                    let m_esc = escape_latex_text(&item.marker);
+                    let keep = if item.text.trim_end().ends_with(':') {
+                        "\\nopagebreak[4]"
+                    } else {
+                        ""
+                    };
+                    if item.level > 0 {
+                        let pad_cm = 1.25 + (item.level as f64) * 0.75;
+                        out.push_str(&format!(
+                            "{{\\leftskip={pad_cm:.2}cm\\noindent {m_esc}\\hspace{{0.25em}}{rendered}{keep}\\par}}\n\n"
+                        ));
+                    } else {
+                        out.push_str(&format!("{m_esc}\\hspace{{0.25em}}{rendered}{keep}\n\n"));
+                    }
+                }
+                prev_was_bib_heading = false;
+            }
+
+            Block::Code { text, .. } => {
+                // Choose a safe Verbatim end delimiter if text itself contains \end{Verbatim}
+                out.push_str(
+                    "\\vspace{0.45\\baselineskip}\n\
+                     \\begin{Verbatim}[fontsize=\\fontsize{12pt}{18pt}\\selectfont,breaklines=true,breakanywhere=true,breaksymbolleft={},breaksymbolright={}]\n",
+                );
+                out.push_str(text);
+                if !text.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(
+                    "\\end{Verbatim}\n\
+                     \\vspace{0.45\\baselineskip}\n\n",
+                );
+                prev_was_bib_heading = false;
+            }
+
+            Block::Equation { .. } => {
+                // Group consecutive equations: 1 blank line before first and after last, compact between
+                let start_idx = idx;
+                while idx + 1 < n && matches!(blocks[idx + 1], Block::Equation { .. }) {
+                    idx += 1;
+                }
+                out.push_str("\\vspace{0.45\\baselineskip}\n");
+                for eq_blk in &blocks[start_idx..=idx] {
+                    if let Block::Equation {
+                        expr, num, label, ..
+                    } = eq_blk
+                    {
+                        let math_body = prepare_latex_math(expr);
+                        let lbl_anchor = label
+                            .as_ref()
+                            .map(|l| format!("\\phantomsection\\hypertarget{{{l}}}{{}}"))
+                            .unwrap_or_default();
+
+                        if contains_long_number(expr) && !has_alignment_env(&math_body) {
+                            // Ultra-long RSA integer equations wrap cleanly across lines via \seqsplit
+                            let flow = render_breakable_math(expr);
+                            if let Some(num_str) = num {
+                                out.push_str(&format!(
+                                    "{lbl_anchor}{{\\noindent\\begin{{minipage}}[b]{{\\dimexpr\\linewidth-2.2cm\\relax}}\\raggedright {flow}\\end{{minipage}}\\hfill({num_str})\\par}}\n"
+                                ));
+                            } else {
+                                out.push_str(&format!(
+                                    "{{\\noindent\\raggedright {flow}\\par}}\n"
+                                ));
+                            }
+                        } else {
+                            let inner = if has_top_level_linebreak(&math_body) && !has_alignment_env(&math_body) {
+                                format!("\\begin{{gathered}}\n{math_body}\n\\end{{gathered}}")
+                            } else {
+                                math_body
+                            };
+                            if let Some(num_str) = num {
+                                out.push_str(&format!(
+                                    "{lbl_anchor}\\begin{{equation}}\n{inner}\n\\tag{{{num_str}}}\n\\end{{equation}}\n"
+                                ));
+                            } else {
+                                out.push_str(&format!("\\[\n{inner}\n\\]\n"));
+                            }
+                        }
+                    }
+                }
+                out.push_str("\\vspace{0.45\\baselineskip}\n\n");
+                prev_was_bib_heading = false;
+            }
+
+            Block::Image {
+                target,
+                caption,
+                width,
+                explication,
+                num,
+                label,
+                ..
+            } => {
+                let img_path = find_obsidian_image(target, md_dir)?;
+                let max_w = if in_landscape { 25.2 } else { 16.5 };
+                let max_h = if in_landscape { 12.0 } else { 19.0 };
+                let req_w = parse_width_cm(width.as_deref());
+                let nat_sz = get_image_size_cm(&img_path);
+
+                let img_opt = if let Some(rw) = req_w {
+                    let w_cm = rw.min(max_w);
+                    if let Some((nw, nh)) = nat_sz {
+                        if nw > 0.0 && w_cm * (nh / nw) > max_h {
+                            format!("height={max_h:.2}cm,keepaspectratio")
+                        } else {
+                            format!("width={w_cm:.2}cm,keepaspectratio")
+                        }
+                    } else {
+                        format!("width={w_cm:.2}cm,keepaspectratio")
+                    }
+                } else if let Some((nw, nh)) = nat_sz {
+                    if nw > 0.0 && nh > 0.0 {
+                        let scale = (max_w / nw).min(max_h / nh);
+                        let w_cm = nw * scale;
+                        format!("width={w_cm:.2}cm,keepaspectratio")
+                    } else {
+                        format!("width={max_w:.2}cm,height={max_h:.2}cm,keepaspectratio")
+                    }
+                } else {
+                    format!("width={max_w:.2}cm,height={max_h:.2}cm,keepaspectratio")
+                };
+
+                let fig_num = num.as_deref().unwrap_or("1");
+                let cap_text = if caption.is_empty() {
+                    format!("Рисунок {fig_num}")
+                } else {
+                    format!("Рисунок {fig_num} – {caption}")
+                };
+                let cap_tex = render_inline(&cap_text, Some(refs), true, false, false, true);
+                let expl_tex = explication.as_ref().map(|e| {
+                    let rendered = render_inline(e, Some(refs), true, false, false, true);
+                    format!("\\vspace{{0.25em}}\n{{\\fontsize{{12pt}}{{14pt}}\\selectfont {rendered}\\par}}\n")
+                }).unwrap_or_default();
+
+                let path_str = img_path.to_string_lossy().replace('\\', "/");
+                let lbl_anchor = label
+                    .as_ref()
+                    .map(|l| format!("\\phantomsection\\hypertarget{{{l}}}{{}}"))
+                    .unwrap_or_default();
+
+                out.push_str(&format!(
+                    "\\vspace{{0.5\\baselineskip}}\n\
+                     \\noindent\\begin{{minipage}}{{\\linewidth}}\n\
+                     {lbl_anchor}\\centering\\singlespacing\n\
+                     \\includegraphics[{img_opt}]{{\\detokenize{{{path_str}}}}}\\par\n\
+                     {expl_tex}\
+                     \\vspace{{0.35em}}\n\
+                     {{\\fontsize{{12pt}}{{14pt}}\\selectfont {cap_tex}\\par}}\n\
+                     \\end{{minipage}}\\par\n\
+                     \\vspace{{0.5\\baselineskip}}\n\n"
+                ));
+                prev_was_bib_heading = false;
+            }
+
+            Block::Table {
+                header,
+                sep,
+                rows,
+                caption,
+                num,
+                label,
+                ..
+            } => {
+                let hdr_cells = split_md_row(header);
+                let ncols = hdr_cells.len().max(1);
+                let aligns = parse_alignments(sep, ncols);
+                let mut parsed_rows: Vec<Vec<String>> = Vec::with_capacity(rows.len());
+                for r_line in rows {
+                    let mut rc = split_md_row(r_line);
+                    rc.resize(ncols, String::new());
+                    parsed_rows.push(rc);
+                }
+
+                let weights = compute_table_col_weights(&hdr_cells, &parsed_rows);
+                let tabcolsep_pt = if ncols >= 6 { 3.5 } else { 5.0 };
+
+                // Build exact full-width column specification for longtable
+                let mut col_specs = String::from("|");
+                for j in 0..ncols {
+                    let align_cmd = match aligns[j] {
+                        ColAlign::Left => r"\raggedright\arraybackslash",
+                        ColAlign::Center => r"\centering\arraybackslash",
+                        ColAlign::Right => r"\raggedleft\arraybackslash",
+                    };
+                    let w = weights[j];
+                    col_specs.push_str(&format!(
+                        ">{{{align_cmd}}}p{{\\dimexpr {w:.4}\\linewidth - {:.1}pt - {:.2}pt\\relax}}|",
+                        2.0 * tabcolsep_pt,
+                        0.5 * ((ncols + 1) as f64) / (ncols as f64)
+                    ));
+                }
+
+                let hdr_row = hdr_cells
+                    .iter()
+                    .enumerate()
+                    .map(|(j, c)| {
+                        let rendered = render_inline(c, Some(refs), true, true, true, false);
+                        let left_bar = if j == 0 { "|" } else { "" };
+                        let w = weights[j];
+                        format!(
+                            "\\multicolumn{{1}}{{{left_bar}>{{\\centering\\arraybackslash}}p{{\\dimexpr {w:.4}\\linewidth - {:.1}pt - {:.2}pt\\relax}}|}}{{{rendered}}}",
+                            2.0 * tabcolsep_pt,
+                            0.5 * ((ncols + 1) as f64) / (ncols as f64)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" & ");
+
+                let lbl_anchor = label
+                    .as_ref()
+                    .map(|l| format!("\\phantomsection\\hypertarget{{{l}}}{{}}"))
+                    .unwrap_or_default();
+
+                let (pre_table_anchor, first_cap_row, cont_cap_row) = if let Some(cap) = caption {
+                    let t_num = num.as_deref().unwrap_or("1");
+                    let full_cap = if cap.is_empty() {
+                        format!("Таблица {t_num}")
+                    } else {
+                        format!("Таблица {t_num} – {cap}")
+                    };
+                    let cap_tex = render_inline(&full_cap, Some(refs), true, false, false, true);
+                    let cont_tex = render_inline(
+                        &format!("Продолжение таблицы {t_num}"),
+                        Some(refs),
+                        true,
+                        false,
+                        false,
+                        false,
+                    );
+                    (
+                        String::new(),
+                        format!(
+                            "\\multicolumn{{{ncols}}}{{@{{}}>{{\\raggedright\\arraybackslash}}p{{\\linewidth}}@{{}}}}{{{lbl_anchor}\\fontsize{{14pt}}{{16pt}}\\selectfont\\hyphenpenalty=10000 {cap_tex}}}\\\\[4pt]\n\\hline\n"
+                        ),
+                        format!(
+                            "\\multicolumn{{{ncols}}}{{@{{}}>{{\\raggedright\\arraybackslash}}p{{\\linewidth}}@{{}}}}{{\\fontsize{{14pt}}{{16pt}}\\selectfont\\hyphenpenalty=10000 {cont_tex}}}\\\\[4pt]\n\\hline\n"
+                        ),
+                    )
+                } else {
+                    (lbl_anchor, "\\hline\n".to_string(), "\\hline\n".to_string())
+                };
+
+                out.push_str(&format!(
+                    "\\begingroup\n\
+                     \\singlespacing\n\
+                     \\fontsize{{12pt}}{{14pt}}\\selectfont\n\
+                     \\hyphenpenalty=50\\exhyphenpenalty=50\n\
+                     \\setlength{{\\tabcolsep}}{{{tabcolsep_pt:.1}pt}}\n\
+                     \\renewcommand{{\\arraystretch}}{{1.2}}\n\
+                     \\setlength{{\\LTpre}}{{0.6\\baselineskip}}\n\
+                     \\setlength{{\\LTpost}}{{0.8\\baselineskip}}\n\
+                     {pre_table_anchor}\
+                     \\begin{{longtable}}{{{col_specs}}}\n\
+                     {first_cap_row}\
+                     {hdr_row} \\\\\n\
+                     \\hline\n\
+                     \\endfirsthead\n\
+                     {cont_cap_row}\
+                     {hdr_row} \\\\\n\
+                     \\hline\n\
+                     \\endhead\n"
+                ));
+
+                for row in &parsed_rows {
+                    let cells_tex: Vec<String> = row
+                        .iter()
+                        .map(|c| render_inline(c, Some(refs), true, true, true, false))
+                        .collect();
+                    out.push_str(&cells_tex.join(" & "));
+                    out.push_str(" \\\\\n\\hline\n");
+                }
+
+                out.push_str("\\end{longtable}\n\\endgroup\n\n");
+                prev_was_bib_heading = false;
+            }
+
+            Block::Landscape { blocks: inner } => {
+                let inner_tex = render_blocks(inner, refs, md_dir, true, bib_emitted)?;
+                out.push_str(&format!(
+                    "\\begin{{landscape}}\n{inner_tex}\\end{{landscape}}\n\n"
+                ));
+                prev_was_bib_heading = false;
+            }
+
+            Block::Appendix {
+                letter,
+                status,
+                title,
+                label,
+                blocks: inner,
+                ..
+            } => {
+                let app_letter = escape_latex_text(letter);
+                let app_status = escape_latex_text(status.trim());
+                let app_title = if title.trim().is_empty() {
+                    String::new()
+                } else {
+                    render_heading_upper(title.trim(), refs)
+                };
+                let lbl_cmd = label
+                    .as_ref()
+                    .map(|l| format!("\\hypertarget{{{l}}}{{}}"))
+                    .unwrap_or_default();
+
+                let mut toc_text = format!("ПРИЛОЖЕНИЕ {app_letter}");
+                if !app_status.is_empty() {
+                    toc_text.push_str(&format!(" ({app_status})"));
+                }
+                if !app_title.is_empty() {
+                    toc_text.push_str(&format!(" {app_title}"));
+                }
+
+                let mut vis_lines = vec![format!("\\textbf{{ПРИЛОЖЕНИЕ {app_letter}}}")];
+                if !app_status.is_empty() {
+                    vis_lines.push(format!("({app_status})"));
+                }
+                if !app_title.is_empty() {
+                    vis_lines.push(format!("\\textbf{{{app_title}}}"));
+                }
+
+                out.push_str(&format!(
+                    "\\clearpage\n\
+                     \\phantomsection{lbl_cmd}\n\
+                     \\addcontentsline{{toc}}{{section}}{{{toc_text}}}\n\
+                     {{\\centering\\singlespacing {}\\par}}\n\
+                     \\vspace{{0.8\\baselineskip}}\\nopagebreak[4]\n\n",
+                    vis_lines.join("\\\\\n")
+                ));
+
+                let inner_tex = render_blocks(inner, refs, md_dir, in_landscape, bib_emitted)?;
+                out.push_str(&inner_tex);
+                out.push('\n');
+                prev_was_bib_heading = false;
+            }
+
+            Block::Bib { lines, labels } => {
+                if !prev_was_bib_heading && !*bib_emitted {
+                    out.push_str("\\gostHOneStruct{}{СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ}\n\n");
+                    *bib_emitted = true;
+                }
+                for (b_idx0, ln) in lines.iter().enumerate() {
+                    let b_num = b_idx0 + 1;
+                    let s1 = BIB_STRIP_1_RX.replace(ln, "");
+                    let s2 = BIB_STRIP_2_RX.replace(&s1, "");
+                    let s3 = BIB_STRIP_3_RX.replace(&s2, "");
+                    let clean = BIB_STRIP_4_RX.replace(&s3, "");
+                    let rendered = render_inline(&clean, Some(refs), true, false, true, false);
+                    let anchor = labels
+                        .get(b_idx0)
+                        .map(|l| format!("\\phantomsection\\hypertarget{{{l}}}{{}}"))
+                        .unwrap_or_default();
+                    out.push_str(&format!("{anchor}{b_num}.\\hspace{{0.25em}}{rendered}\n\n"));
+                }
+                prev_was_bib_heading = false;
+            }
+        }
+        idx += 1;
+    }
+
+    Ok(out)
+}
+
+fn build_titlepage_latex(meta: &Frontmatter) -> String {
+    let school = meta
+        .school
+        .as_deref()
+        .or(meta.department.as_deref())
+        .unwrap_or("Школа бакалавриата ИРИТ-РтФ")
+        .trim();
+    let work = meta.work.as_deref().unwrap_or("").trim();
+    let title = meta.title.as_deref().unwrap_or("").trim();
+    let discipline = meta.discipline.as_deref().unwrap_or("").trim();
+    let students = meta.students_list();
+    let groups = meta.groups_list(students.len());
+    let teacher = meta
+        .teacher
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("________________");
+    let city = meta
+        .city
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Екатеринбург");
+    let year = meta.year_string();
+
+    let mut student_lines = Vec::new();
+    if !students.is_empty() {
+        for (idx, st_name) in students.iter().enumerate() {
+            let grp = groups
+                .get(idx)
+                .or_else(|| groups.last())
+                .map(String::as_str)
+                .unwrap_or("");
+            student_lines.push(format!("Студент: {}", escape_latex_text(st_name)));
+            student_lines.push(format!("Группа: {}", escape_latex_text(grp)));
+        }
+    } else {
+        let grp = groups.first().map(String::as_str).unwrap_or("");
+        student_lines.push("Студент:".to_string());
+        student_lines.push(format!("Группа: {}", escape_latex_text(grp)));
+    }
+    let student_block = student_lines.join(" \\\\\n");
+
+    let mut center_lines = vec!["ОТЧЕТ".to_string()];
+    if !work.is_empty() {
+        center_lines.push(escape_latex_text(&cap_first(work)));
+    }
+    if !title.is_empty() {
+        center_lines.push(format!("«{}»", escape_latex_text(&cap_first(title))));
+    }
+    if !discipline.is_empty() {
+        center_lines.push("По дисциплине".to_string());
+        center_lines.push(format!("«{}»", escape_latex_text(&cap_first(discipline))));
+    }
+    let center_block = center_lines.join(" \\\\\n");
+
+    format!(
+        "\\begin{{titlepage}}\n\
+         \\thispagestyle{{empty}}\n\
+         \\singlespacing\n\
+         \\fontsize{{14pt}}{{17pt}}\\selectfont\n\
+         \\setlength{{\\parindent}}{{0pt}}\n\
+         \\begin{{center}}\n\
+         Министерство науки и высшего образования Российской Федерации \\\\\n\
+         ФГАОУ ВО «Уральский федеральный университет имени первого Президента России Б.Н. Ельцина» \\\\\n\
+         {}\n\
+         \\end{{center}}\n\
+         \\vspace{{1.8cm}}\n\
+         \\begin{{flushright}}\n\
+         \\begin{{minipage}}{{8.5cm}}\n\
+         \\raggedright\n\
+         Оценка работы: \\_\\_\\_\\_\\_\\_\\_\\_\\_\\_\\_\\_\\_\\_\\_\\_ \\\\\n\
+         Преподаватель: {}\n\
+         \\end{{minipage}}\n\
+         \\end{{flushright}}\n\
+         \\vfill\n\
+         \\begin{{center}}\n\
+         {center_block}\n\
+         \\end{{center}}\n\
+         \\vfill\n\
+         \\begin{{flushleft}}\n\
+         {student_block}\n\
+         \\end{{flushleft}}\n\
+         \\vfill\n\
+         \\begin{{center}}\n\
+         {{\\fontsize{{12pt}}{{14pt}}\\selectfont {} {}}}\n\
+         \\end{{center}}\n\
+         \\end{{titlepage}}\n\
+         \\setcounter{{page}}{{2}}\n\n",
+        escape_latex_text(school),
+        escape_latex_text(teacher),
+        escape_latex_text(city),
+        escape_latex_text(&year),
+    )
+}
+
+/// Renders the full XeLaTeX document compliant with GOST 7.32–2017.
+pub fn render_document(
+    meta: &Frontmatter,
+    blocks: &[Block],
+    refs: &RefRegistry,
+    md_dir: &Path,
+    has_tp: bool,
+) -> Result<String> {
+    let mut bib_emitted = refs.has_bib_heading;
+    let body_tex = render_blocks(blocks, refs, md_dir, false, &mut bib_emitted)?;
+    let tp_tex = if has_tp {
+        build_titlepage_latex(meta)
+    } else {
+        String::new()
+    };
+
+    let preamble = r#"\documentclass[a4paper,14pt]{extarticle}
+\usepackage[left=30mm,right=15mm,top=20mm,bottom=20mm]{geometry}
+\usepackage{fontspec}
+\usepackage{polyglossia}
+\setdefaultlanguage{russian}
+\setotherlanguage{english}
+
+\IfFontExistsTF{Times New Roman}{%
+  \setmainfont{Times New Roman}%
+  \newfontfamily\cyrillicfont{Times New Roman}%
+  \newfontfamily\cyrillicfontsf{Times New Roman}%
+}{%
+  \setmainfont{Liberation Serif}%
+  \newfontfamily\cyrillicfont{Liberation Serif}%
+  \newfontfamily\cyrillicfontsf{Liberation Serif}%
+}
+\IfFontExistsTF{Courier New}{%
+  \setmonofont{Courier New}[Scale=0.86]%
+  \newfontfamily\cyrillicfonttt{Courier New}[Scale=0.86]%
+}{%
+  \setmonofont{Liberation Mono}[Scale=0.86]%
+  \newfontfamily\cyrillicfonttt{Liberation Mono}[Scale=0.86]%
+}
+
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{icomma}
+\usepackage{seqsplit}
+\usepackage{setspace}
+\usepackage{indentfirst}
+\usepackage{fancyhdr}
+\usepackage{graphicx}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{calc}
+\usepackage{pdflscape}
+\usepackage{fvextra}
+\usepackage{needspace}
+\usepackage{tocloft}
+\usepackage[bottom,hang]{footmisc}
+\usepackage[hidelinks,unicode]{hyperref}
+
+% Russian GOST math operators (compatible with both Obsidian \operatorname{...} and Russian TeX macros)
+\DeclareMathOperator{\tg}{tg}
+\DeclareMathOperator{\ctg}{ctg}
+\DeclareMathOperator{\arctg}{arctg}
+\DeclareMathOperator{\arcctg}{arcctg}
+\DeclareMathOperator{\sh}{sh}
+\DeclareMathOperator{\ch}{ch}
+\DeclareMathOperator{\cth}{cth}
+\DeclareMathOperator{\arsh}{arsh}
+\DeclareMathOperator{\arch}{arch}
+\DeclareMathOperator{\arth}{arth}
+\DeclareMathOperator{\const}{const}
+\DeclareMathOperator{\opt}{opt}
+\AtBeginDocument{%
+  \def\th{\operatorname{th}}%
+  \def\lg{\operatorname{lg}}%
+}
+
+% GOST 7.32 spacing, indentation & no hyphenation in prose
+\onehalfspacing
+\setlength{\parindent}{1.25cm}
+\setlength{\parskip}{0pt}
+\hyphenpenalty=10000
+\exhyphenpenalty=10000
+\emergencystretch=3em
+\sloppy
+
+% Pagination: Arabic bottom-center 14pt, no dots
+\pagestyle{fancy}
+\fancyhf{}
+\renewcommand{\headrulewidth}{0pt}
+\renewcommand{\footrulewidth}{0pt}
+\fancyfoot[C]{\fontsize{14pt}{14pt}\selectfont\thepage}
+\setlength{\footskip}{12mm}
+
+% Footnotes: 5cm left separator, 1.25cm indent, 10pt
+\setlength{\footnotemargin}{1.25cm}
+\renewcommand{\footnoterule}{\kern-3pt\hrule width 5cm height 0.5pt\kern 2.5pt}
+\renewcommand{\footnotesize}{\fontsize{10pt}{12pt}\selectfont}
+
+% Table of contents styling (GOST: centered bold СОДЕРЖАНИЕ, dotted leaders, 14pt regular black)
+\setcounter{tocdepth}{3}
+\renewcommand{\cftsecleader}{\cftdotfill{\cftdotsep}}
+\renewcommand{\cftsubsecleader}{\cftdotfill{\cftdotsep}}
+\renewcommand{\cftsubsubsecleader}{\cftdotfill{\cftdotsep}}
+\renewcommand{\cftdotsep}{1.5}
+\renewcommand{\cftsecfont}{\normalfont\fontsize{14pt}{17pt}\selectfont}
+\renewcommand{\cftsecpagefont}{\normalfont\fontsize{14pt}{17pt}\selectfont}
+\renewcommand{\cftsubsecfont}{\normalfont\fontsize{14pt}{17pt}\selectfont}
+\renewcommand{\cftsubsecpagefont}{\normalfont\fontsize{14pt}{17pt}\selectfont}
+\renewcommand{\cftsubsubsecfont}{\normalfont\fontsize{14pt}{17pt}\selectfont}
+\renewcommand{\cftsubsubsecpagefont}{\normalfont\fontsize{14pt}{17pt}\selectfont}
+\setlength{\cftbeforesecskip}{3pt}
+\setlength{\cftbeforesubsecskip}{2pt}
+\setlength{\cftbeforesubsubsecskip}{2pt}
+\setlength{\cftsecindent}{0pt}
+\setlength{\cftsubsecindent}{1.2em}
+\setlength{\cftsubsubsecindent}{2.4em}
+
+\makeatletter
+\newcommand{\gostToc}{%
+  {\centering\textbf{СОДЕРЖАНИЕ}\par}\vspace{0.8\baselineskip}%
+  {\singlespacing\@starttoc{toc}}%
+}
+\makeatother
+
+% GOST Headings 1-4 (sticky via needspace + \nopagebreak)
+\newcommand{\gostHOneStruct}[2]{%
+  \clearpage
+  \phantomsection#1%
+  \addcontentsline{toc}{section}{#2}%
+  {\centering\singlespacing\textbf{#2}\par}%
+  \vspace{0.8\baselineskip}\nopagebreak[4]%
+}
+\newcommand{\gostHOneNum}[2]{%
+  \clearpage
+  \phantomsection#1%
+  \addcontentsline{toc}{section}{#2}%
+  {\raggedright\singlespacing\hspace*{1.25cm}\textbf{#2}\par}%
+  \vspace{0.8\baselineskip}\nopagebreak[4]%
+}
+\newcommand{\gostHTwo}[2]{%
+  \needspace{4\baselineskip}%
+  \vspace{0.8\baselineskip}%
+  \phantomsection#1%
+  \addcontentsline{toc}{subsection}{#2}%
+  {\raggedright\singlespacing\hspace*{1.25cm}\textbf{#2}\par}%
+  \vspace{0.5\baselineskip}\nopagebreak[4]%
+}
+\newcommand{\gostHThree}[2]{%
+  \needspace{4\baselineskip}%
+  \vspace{0.6\baselineskip}%
+  \phantomsection#1%
+  \addcontentsline{toc}{subsubsection}{#2}%
+  {\raggedright\singlespacing\hspace*{1.25cm}\textit{#2}\par}%
+  \vspace{0.4\baselineskip}\nopagebreak[4]%
+}
+\newcommand{\gostHFour}[2]{%
+  \needspace{3\baselineskip}%
+  \vspace{0.5\baselineskip}%
+  \phantomsection#1%
+  {\raggedright\singlespacing\hspace*{1.25cm}#2\par}%
+  \vspace{0.3\baselineskip}\nopagebreak[4]%
+}
+
+% Equation spacing
+\setlength{\abovedisplayskip}{6pt}
+\setlength{\belowdisplayskip}{6pt}
+\setlength{\abovedisplayshortskip}{4pt}
+\setlength{\belowdisplayshortskip}{4pt}
+
+\begin{document}
+"#;
+
+    Ok(format!("{preamble}\n{tp_tex}{body_tex}\\end{{document}}\n"))
+}
