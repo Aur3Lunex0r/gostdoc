@@ -869,7 +869,7 @@ fn render_blocks(
                 let verb_opts = "fontsize=\\fontsize{12pt}{18pt}\\selectfont,breaklines=true,breakanywhere=true,breaksymbolleft={},breaksymbolright={}";
                 if !text.contains(r"\end{Verbatim}") {
                     out.push_str(&format!(
-                        "\\vspace{{0.5\\baselineskip}}\n\
+                        "\\vspace{{0.25\\baselineskip}}\n\
                          \\begingroup\n\
                          \\setlength{{\\topsep}}{{0pt}}\\setlength{{\\partopsep}}{{0pt}}\n\
                          \\begin{{Verbatim}}[{verb_opts}]\n"
@@ -881,7 +881,7 @@ fn render_blocks(
                     out.push_str(
                         "\\end{Verbatim}\n\
                          \\endgroup\n\
-                         \\vspace{0.5\\baselineskip}\n\n",
+                         \\vspace{0.25\\baselineskip}\n\n",
                     );
                 } else {
                     // Choose a collision-free Verbatim environment name via fvextra/fancyvrb
@@ -894,7 +894,7 @@ fn render_blocks(
                         env_idx += 1;
                     };
                     out.push_str(&format!(
-                        "\\vspace{{0.5\\baselineskip}}\n\
+                        "\\vspace{{0.25\\baselineskip}}\n\
                          \\begingroup\n\
                          \\setlength{{\\topsep}}{{0pt}}\\setlength{{\\partopsep}}{{0pt}}\n\
                          \\DefineVerbatimEnvironment{{{env_name}}}{{Verbatim}}{{{verb_opts}}}\n\
@@ -907,7 +907,7 @@ fn render_blocks(
                     out.push_str(&format!(
                         "\\end{{{env_name}}}\n\
                          \\endgroup\n\
-                         \\vspace{{0.5\\baselineskip}}\n\n"
+                         \\vspace{{0.25\\baselineskip}}\n\n"
                     ));
                 }
                 prev_was_bib_heading = false;
@@ -958,15 +958,15 @@ fn render_blocks(
                             let flow = render_breakable_math(expr);
                             let wrap_box = if let Some(num_str) = num {
                                 format!(
-                                    "\\par\\vspace{{0.75\\baselineskip}}\n\
+                                    "\\par\\vspace{{0.3\\baselineskip}}\n\
                                      {{\\noindent{lbl_phantom}\\begin{{minipage}}[b]{{\\dimexpr\\linewidth-2.4cm\\relax}}\\raggedright {flow}\\end{{minipage}}\\hfill({num_str})\\par}}\n\
-                                     \\vspace{{0.75\\baselineskip}}\n"
+                                     \\vspace{{0.3\\baselineskip}}\n"
                                 )
                             } else {
                                 format!(
-                                    "\\par\\vspace{{0.75\\baselineskip}}\n\
+                                    "\\par\\vspace{{0.3\\baselineskip}}\n\
                                      {{\\noindent\\raggedright {flow}\\par}}\n\
-                                     \\vspace{{0.75\\baselineskip}}\n"
+                                     \\vspace{{0.3\\baselineskip}}\n"
                                 )
                             };
                             let mut fit_eq = String::new();
@@ -1098,7 +1098,7 @@ fn render_blocks(
                     .unwrap_or_default();
 
                 out.push_str(&format!(
-                    "\\vspace{{0.7\\baselineskip}}\n\
+                    "\\vspace{{0.35\\baselineskip}}\n\
                      \\noindent\\begin{{minipage}}{{\\linewidth}}\n\
                      \\centering\\singlespacing{lbl_anchor}\n\
                      \\includegraphics[{img_opt}]{{\\detokenize{{{path_str}}}}}\\par\n\
@@ -1106,7 +1106,7 @@ fn render_blocks(
                      \\vspace{{0.35em}}\n\
                      {{\\fontsize{{12pt}}{{14pt}}\\selectfont {cap_tex}\\par}}\n\
                      \\end{{minipage}}\\par\n\
-                     \\vspace{{0.7\\baselineskip}}\n\n"
+                     \\vspace{{0.35\\baselineskip}}\n\n"
                 ));
                 prev_was_bib_heading = false;
             }
@@ -1212,8 +1212,8 @@ fn render_blocks(
                      \\hyphenpenalty=50\\exhyphenpenalty=50\n\
                      \\setlength{{\\tabcolsep}}{{{tabcolsep_pt:.1}pt}}\n\
                      \\renewcommand{{\\arraystretch}}{{1.2}}\n\
-                     \\setlength{{\\LTpre}}{{0.8\\baselineskip}}\n\
-                     \\setlength{{\\LTpost}}{{0.8\\baselineskip}}\n\
+                     \\setlength{{\\LTpre}}{{0.35\\baselineskip}}\n\
+                     \\setlength{{\\LTpost}}{{0.35\\baselineskip}}\n\
                      {pre_table_anchor}\
                      \\begin{{longtable}}{{{col_specs}}}\n\
                      {first_cap_row}\
@@ -1297,7 +1297,7 @@ fn render_blocks(
                      \\phantomsection{lbl_cmd}\n\
                      \\addcontentsline{{toc}}{{section}}{{{toc_text}}}\n\
                      {{\\centering\\singlespacing {}\\par}}\n\
-                     \\vspace{{0.8\\baselineskip}}\\nopagebreak[4]\n\n",
+                     \\vspace{{0.15\\baselineskip}}\\nopagebreak[4]\n\n",
                     vis_lines.join("\\\\\n")
                 ));
 
@@ -1559,7 +1559,7 @@ pub fn render_document(
 
 \makeatletter
 \newcommand{\gostToc}{%
-  {\centering\textbf{СОДЕРЖАНИЕ}\par}\vspace{0.8\baselineskip}%
+  {\centering\textbf{СОДЕРЖАНИЕ}\par}\vspace{0.25\baselineskip}%
   {\singlespacing\@starttoc{toc}}%
 }
 \makeatother
@@ -1570,44 +1570,44 @@ pub fn render_document(
   \phantomsection#1%
   \addcontentsline{toc}{section}{#2}%
   {\centering\singlespacing\textbf{#2}\par}%
-  \vspace{1.0\baselineskip}\nopagebreak[4]%
+  \vspace{0.15\baselineskip}\nopagebreak[4]%
 }
 \newcommand{\gostHOneNum}[2]{%
   \clearpage
   \phantomsection#1%
   \addcontentsline{toc}{section}{#2}%
   {\raggedright\singlespacing\hspace*{1.25cm}\textbf{#2}\par}%
-  \vspace{1.0\baselineskip}\nopagebreak[4]%
+  \vspace{0.15\baselineskip}\nopagebreak[4]%
 }
 \newcommand{\gostHTwo}[2]{%
   \needspace{4\baselineskip}%
-  \vspace{1.0\baselineskip}%
+  \vspace{0.4\baselineskip}%
   \phantomsection#1%
   \addcontentsline{toc}{subsection}{#2}%
   {\raggedright\singlespacing\hspace*{1.25cm}\textbf{#2}\par}%
-  \vspace{0.7\baselineskip}\nopagebreak[4]%
+  \vspace{0.1\baselineskip}\nopagebreak[4]%
 }
 \newcommand{\gostHThree}[2]{%
   \needspace{4\baselineskip}%
-  \vspace{0.8\baselineskip}%
+  \vspace{0.3\baselineskip}%
   \phantomsection#1%
   \addcontentsline{toc}{subsubsection}{#2}%
   {\raggedright\singlespacing\hspace*{1.25cm}\textit{#2}\par}%
-  \vspace{0.6\baselineskip}\nopagebreak[4]%
+  \vspace{0.05\baselineskip}\nopagebreak[4]%
 }
 \newcommand{\gostHFour}[2]{%
   \needspace{3\baselineskip}%
-  \vspace{0.6\baselineskip}%
+  \vspace{0.2\baselineskip}%
   \phantomsection#1%
   {\raggedright\singlespacing\hspace*{1.25cm}#2\par}%
-  \vspace{0.4\baselineskip}\nopagebreak[4]%
+  \nopagebreak[4]%
 }
 
-% Equation spacing (GOST 7.32 p. 6.7.1: ~1 blank line above and below)
-\setlength{\abovedisplayskip}{0.75\baselineskip}
-\setlength{\belowdisplayskip}{0.75\baselineskip}
-\setlength{\abovedisplayshortskip}{0.55\baselineskip}
-\setlength{\belowdisplayshortskip}{0.55\baselineskip}
+% Equation spacing (avoid extra blank-line gaps above and below display formulas)
+\setlength{\abovedisplayskip}{0.35\baselineskip}
+\setlength{\belowdisplayskip}{0.35\baselineskip}
+\setlength{\abovedisplayshortskip}{0.2\baselineskip}
+\setlength{\belowdisplayshortskip}{0.2\baselineskip}
 
 \begin{document}
 "#;
