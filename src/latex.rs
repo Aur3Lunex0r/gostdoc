@@ -1297,7 +1297,7 @@ fn render_blocks(
                      \\phantomsection{lbl_cmd}\n\
                      \\addcontentsline{{toc}}{{section}}{{{toc_text}}}\n\
                      {{\\centering\\singlespacing {}\\par}}\n\
-                     \\vspace{{0.15\\baselineskip}}\\nopagebreak[4]\n\n",
+                     \\nopagebreak[4]\n\n",
                     vis_lines.join("\\\\\n")
                 ));
 
@@ -1559,7 +1559,7 @@ pub fn render_document(
 
 \makeatletter
 \newcommand{\gostToc}{%
-  {\centering\textbf{СОДЕРЖАНИЕ}\par}\vspace{0.25\baselineskip}%
+  {\centering\textbf{СОДЕРЖАНИЕ}\par}\vspace{0.15\baselineskip}%
   {\singlespacing\@starttoc{toc}}%
 }
 \makeatother
@@ -1570,34 +1570,34 @@ pub fn render_document(
   \phantomsection#1%
   \addcontentsline{toc}{section}{#2}%
   {\centering\singlespacing\textbf{#2}\par}%
-  \vspace{0.15\baselineskip}\nopagebreak[4]%
+  \nopagebreak[4]%
 }
 \newcommand{\gostHOneNum}[2]{%
   \clearpage
   \phantomsection#1%
   \addcontentsline{toc}{section}{#2}%
   {\raggedright\singlespacing\hspace*{1.25cm}\textbf{#2}\par}%
-  \vspace{0.15\baselineskip}\nopagebreak[4]%
+  \nopagebreak[4]%
 }
 \newcommand{\gostHTwo}[2]{%
   \needspace{4\baselineskip}%
-  \vspace{0.4\baselineskip}%
+  \vspace{0.3\baselineskip}%
   \phantomsection#1%
   \addcontentsline{toc}{subsection}{#2}%
   {\raggedright\singlespacing\hspace*{1.25cm}\textbf{#2}\par}%
-  \vspace{0.1\baselineskip}\nopagebreak[4]%
+  \nopagebreak[4]%
 }
 \newcommand{\gostHThree}[2]{%
   \needspace{4\baselineskip}%
-  \vspace{0.3\baselineskip}%
+  \vspace{0.2\baselineskip}%
   \phantomsection#1%
   \addcontentsline{toc}{subsubsection}{#2}%
   {\raggedright\singlespacing\hspace*{1.25cm}\textit{#2}\par}%
-  \vspace{0.05\baselineskip}\nopagebreak[4]%
+  \nopagebreak[4]%
 }
 \newcommand{\gostHFour}[2]{%
   \needspace{3\baselineskip}%
-  \vspace{0.2\baselineskip}%
+  \vspace{0.15\baselineskip}%
   \phantomsection#1%
   {\raggedright\singlespacing\hspace*{1.25cm}#2\par}%
   \nopagebreak[4]%
