@@ -5,7 +5,7 @@ use std::path::Path;
 use crate::frontmatter::Frontmatter;
 use crate::math::{
     contains_long_number, has_alignment_env, has_top_level_linebreak, prepare_latex_math,
-    render_breakable_math,
+    render_breakable_math, split_gost_display_equation,
 };
 use crate::parser::{
     find_obsidian_image, get_image_size_cm, parse_alignments, parse_width_cm, split_md_row, Block,
@@ -716,12 +716,12 @@ fn compute_table_col_weights(hdr_cells: &[String], parsed_rows: &[Vec<String>]) 
         let col_max = b_lens.last().copied().unwrap_or(0).max(hl);
         let eff = hdr_eff.max(body_eff).max(4.0);
         // Narrow index columns like "№" get a compact weight
-        let w = if col_max <= 4 { 2.6 } else { eff.powf(0.8) };
+        let w = if col_max <= 4 { 1.8 } else { eff.powf(0.8) };
         raw_weights.push(w);
     }
 
     let sum: f64 = raw_weights.iter().sum::<f64>().max(1.0);
-    let min_w = (0.06_f64).min(0.8 / (ncols as f64));
+    let min_w = (0.045_f64).min(0.8 / (ncols as f64));
     let mut weights: Vec<f64> = raw_weights
         .into_iter()
         .map(|w| (w / sum).max(min_w))
@@ -778,7 +778,7 @@ fn render_blocks(
             } => {
                 let lbl_cmd = label
                     .as_ref()
-                    .map(|l| format!("\\hypertarget{{{l}}}{{}}"))
+                    .map(|l| format!("\\label{{{l}}}"))
                     .unwrap_or_default();
                 match level {
                     1 => {
@@ -815,10 +815,19 @@ fn render_blocks(
                 if *is_where {
                     out.push_str(&format!("{{\\noindent {rendered}\\par}}\n\n"));
                 } else {
+                    let next_is_equation =
+                        idx + 1 < n && matches!(blocks[idx + 1], Block::Equation { .. });
                     let keep_next = text.trim_end().ends_with(':')
                         && idx + 1 < n
                         && !matches!(blocks[idx + 1], Block::Toc | Block::PageBreak | Block::Heading { .. });
-                    if keep_next {
+                    if next_is_equation {
+                        // Stay in horizontal mode so \begin{equation} does not emit a phantom blank line
+                        if keep_next {
+                            out.push_str(&format!("{rendered}\\nopagebreak[4]%\n"));
+                        } else {
+                            out.push_str(&format!("{rendered}%\n"));
+                        }
+                    } else if keep_next {
                         out.push_str(&format!("{rendered}\\nopagebreak[4]\n\n"));
                     } else {
                         out.push_str(&format!("{rendered}\n\n"));
@@ -860,7 +869,9 @@ fn render_blocks(
                 let verb_opts = "fontsize=\\fontsize{12pt}{18pt}\\selectfont,breaklines=true,breakanywhere=true,breaksymbolleft={},breaksymbolright={}";
                 if !text.contains(r"\end{Verbatim}") {
                     out.push_str(&format!(
-                        "\\vspace{{0.45\\baselineskip}}\n\
+                        "\\vspace{{0.5\\baselineskip}}\n\
+                         \\begingroup\n\
+                         \\setlength{{\\topsep}}{{0pt}}\\setlength{{\\partopsep}}{{0pt}}\n\
                          \\begin{{Verbatim}}[{verb_opts}]\n"
                     ));
                     out.push_str(text);
@@ -869,7 +880,8 @@ fn render_blocks(
                     }
                     out.push_str(
                         "\\end{Verbatim}\n\
-                         \\vspace{0.45\\baselineskip}\n\n",
+                         \\endgroup\n\
+                         \\vspace{0.5\\baselineskip}\n\n",
                     );
                 } else {
                     // Choose a collision-free Verbatim environment name via fvextra/fancyvrb
@@ -882,8 +894,9 @@ fn render_blocks(
                         env_idx += 1;
                     };
                     out.push_str(&format!(
-                        "\\vspace{{0.45\\baselineskip}}\n\
+                        "\\vspace{{0.5\\baselineskip}}\n\
                          \\begingroup\n\
+                         \\setlength{{\\topsep}}{{0pt}}\\setlength{{\\partopsep}}{{0pt}}\n\
                          \\DefineVerbatimEnvironment{{{env_name}}}{{Verbatim}}{{{verb_opts}}}\n\
                          \\begin{{{env_name}}}\n"
                     ));
@@ -894,59 +907,129 @@ fn render_blocks(
                     out.push_str(&format!(
                         "\\end{{{env_name}}}\n\
                          \\endgroup\n\
-                         \\vspace{{0.45\\baselineskip}}\n\n"
+                         \\vspace{{0.5\\baselineskip}}\n\n"
                     ));
                 }
                 prev_was_bib_heading = false;
             }
 
             Block::Equation { .. } => {
-                // Group consecutive equations: 1 blank line before first and after last, compact between
                 let start_idx = idx;
                 while idx + 1 < n && matches!(blocks[idx + 1], Block::Equation { .. }) {
                     idx += 1;
                 }
-                out.push_str("\\vspace{0.45\\baselineskip}\n");
-                for eq_blk in &blocks[start_idx..=idx] {
+                let prev_was_attached_para = start_idx > 0
+                    && matches!(blocks[start_idx - 1], Block::Para { is_where: false, .. });
+
+                let emit_std_eq = |dst: &mut String,
+                                   inner: &str,
+                                   num: Option<&String>,
+                                   label: Option<&String>,
+                                   in_hmode: bool| {
+                    if !in_hmode {
+                        dst.push_str("\\nointerlineskip\n");
+                    }
+                    let lbl_inner = label
+                        .map(|l| format!("\\label{{{l}}}\n"))
+                        .unwrap_or_default();
+                    if let Some(num_str) = num {
+                        dst.push_str(&format!(
+                            "\\begin{{equation}}\n{inner}\n{lbl_inner}\\tag{{{num_str}}}\n\\end{{equation}}\n"
+                        ));
+                    } else {
+                        dst.push_str(&format!("\\[\n{inner}\n\\]\n"));
+                    }
+                };
+
+                for (eq_i, eq_blk) in blocks[start_idx..=idx].iter().enumerate() {
                     if let Block::Equation {
                         expr, num, label, ..
                     } = eq_blk
                     {
+                        let in_hmode = eq_i == 0 && prev_was_attached_para;
                         let math_body = prepare_latex_math(expr);
-                        let lbl_anchor = label
+                        let lbl_phantom = label
                             .as_ref()
-                            .map(|l| format!("\\phantomsection\\hypertarget{{{l}}}{{}}"))
+                            .map(|l| format!("\\phantomsection\\label{{{l}}}"))
                             .unwrap_or_default();
 
                         if contains_long_number(expr) && !has_alignment_env(&math_body) {
-                            // Ultra-long RSA integer equations wrap cleanly across lines via \seqsplit
+                            // Measure width at XeLaTeX compile time: center if it fits, else wrap via \seqsplit
                             let flow = render_breakable_math(expr);
-                            if let Some(num_str) = num {
+                            let wrap_box = if let Some(num_str) = num {
+                                format!(
+                                    "\\par\\vspace{{0.75\\baselineskip}}\n\
+                                     {{\\noindent{lbl_phantom}\\begin{{minipage}}[b]{{\\dimexpr\\linewidth-2.4cm\\relax}}\\raggedright {flow}\\end{{minipage}}\\hfill({num_str})\\par}}\n\
+                                     \\vspace{{0.75\\baselineskip}}\n"
+                                )
+                            } else {
+                                format!(
+                                    "\\par\\vspace{{0.75\\baselineskip}}\n\
+                                     {{\\noindent\\raggedright {flow}\\par}}\n\
+                                     \\vspace{{0.75\\baselineskip}}\n"
+                                )
+                            };
+                            let mut fit_eq = String::new();
+                            emit_std_eq(&mut fit_eq, &math_body, num.as_ref(), label.as_ref(), in_hmode);
+                            out.push_str(&format!(
+                                "\\sbox{{\\gostEqBox}}{{$\\displaystyle {math_body}$}}%\n\
+                                 \\ifdim\\wd\\gostEqBox>\\dimexpr\\linewidth-2.4cm\\relax%\n\
+                                 {wrap_box}\
+                                 \\else%\n\
+                                 {fit_eq}\
+                                 \\fi\n"
+                            ));
+                        } else if !has_top_level_linebreak(&math_body)
+                            && !has_alignment_env(&math_body)
+                        {
+                            if let Some(wrapped) = split_gost_display_equation(&math_body) {
+                                // GOST 7.32 p. 6.7.3: auto-wrap overflowing display equations with repeated operator
+                                let mut wrapped_eq = String::new();
+                                emit_std_eq(
+                                    &mut wrapped_eq,
+                                    &wrapped,
+                                    num.as_ref(),
+                                    label.as_ref(),
+                                    in_hmode,
+                                );
+                                let mut single_eq = String::new();
+                                emit_std_eq(
+                                    &mut single_eq,
+                                    &math_body,
+                                    num.as_ref(),
+                                    label.as_ref(),
+                                    in_hmode,
+                                );
                                 out.push_str(&format!(
-                                    "{lbl_anchor}{{\\noindent\\begin{{minipage}}[b]{{\\dimexpr\\linewidth-2.2cm\\relax}}\\raggedright {flow}\\end{{minipage}}\\hfill({num_str})\\par}}\n"
+                                    "\\sbox{{\\gostEqBox}}{{$\\displaystyle {math_body}$}}%\n\
+                                     \\ifdim\\wd\\gostEqBox>\\dimexpr\\linewidth-2.4cm\\relax%\n\
+                                     {wrapped_eq}\
+                                     \\else%\n\
+                                     {single_eq}\
+                                     \\fi\n"
                                 ));
                             } else {
-                                out.push_str(&format!(
-                                    "{{\\noindent\\raggedright {flow}\\par}}\n"
-                                ));
+                                emit_std_eq(
+                                    &mut out,
+                                    &math_body,
+                                    num.as_ref(),
+                                    label.as_ref(),
+                                    in_hmode,
+                                );
                             }
                         } else {
-                            let inner = if has_top_level_linebreak(&math_body) && !has_alignment_env(&math_body) {
+                            let inner = if has_top_level_linebreak(&math_body)
+                                && !has_alignment_env(&math_body)
+                            {
                                 format!("\\begin{{gathered}}\n{math_body}\n\\end{{gathered}}")
                             } else {
                                 math_body
                             };
-                            if let Some(num_str) = num {
-                                out.push_str(&format!(
-                                    "{lbl_anchor}\\begin{{equation}}\n{inner}\n\\tag{{{num_str}}}\n\\end{{equation}}\n"
-                                ));
-                            } else {
-                                out.push_str(&format!("\\[\n{inner}\n\\]\n"));
-                            }
+                            emit_std_eq(&mut out, &inner, num.as_ref(), label.as_ref(), in_hmode);
                         }
                     }
                 }
-                out.push_str("\\vspace{0.45\\baselineskip}\n\n");
+                out.push('\n');
                 prev_was_bib_heading = false;
             }
 
@@ -1011,19 +1094,19 @@ fn render_blocks(
                 }
                 let lbl_anchor = label
                     .as_ref()
-                    .map(|l| format!("\\phantomsection\\hypertarget{{{l}}}{{}}"))
+                    .map(|l| format!("\\phantomsection\\label{{{l}}}"))
                     .unwrap_or_default();
 
                 out.push_str(&format!(
-                    "\\vspace{{0.5\\baselineskip}}\n\
+                    "\\vspace{{0.7\\baselineskip}}\n\
                      \\noindent\\begin{{minipage}}{{\\linewidth}}\n\
-                     {lbl_anchor}\\centering\\singlespacing\n\
+                     \\centering\\singlespacing{lbl_anchor}\n\
                      \\includegraphics[{img_opt}]{{\\detokenize{{{path_str}}}}}\\par\n\
                      {expl_tex}\
                      \\vspace{{0.35em}}\n\
                      {{\\fontsize{{12pt}}{{14pt}}\\selectfont {cap_tex}\\par}}\n\
                      \\end{{minipage}}\\par\n\
-                     \\vspace{{0.5\\baselineskip}}\n\n"
+                     \\vspace{{0.7\\baselineskip}}\n\n"
                 ));
                 prev_was_bib_heading = false;
             }
@@ -1074,7 +1157,7 @@ fn render_blocks(
                         let left_bar = if j == 0 { "|" } else { "" };
                         let w = weights[j];
                         format!(
-                            "\\multicolumn{{1}}{{{left_bar}>{{\\centering\\arraybackslash}}p{{\\dimexpr {w:.4}\\linewidth - {:.1}pt - {:.2}pt\\relax}}|}}{{{rendered}}}",
+                            "\\multicolumn{{1}}{{{left_bar}>{{\\centering\\arraybackslash}}m{{\\dimexpr {w:.4}\\linewidth - {:.1}pt - {:.2}pt\\relax}}|}}{{{rendered}}}",
                             2.0 * tabcolsep_pt,
                             0.5 * ((ncols + 1) as f64) / (ncols as f64)
                         )
@@ -1084,7 +1167,7 @@ fn render_blocks(
 
                 let lbl_anchor = label
                     .as_ref()
-                    .map(|l| format!("\\phantomsection\\hypertarget{{{l}}}{{}}"))
+                    .map(|l| format!("\\phantomsection\\label{{{l}}}"))
                     .unwrap_or_default();
 
                 let (pre_table_anchor, first_cap_row, cont_cap_row) = if let Some(cap) = caption {
@@ -1116,6 +1199,12 @@ fn render_blocks(
                     (lbl_anchor, "\\hline\n".to_string(), "\\hline\n".to_string())
                 };
 
+                let last_foot = if parsed_rows.is_empty() {
+                    "\\endfoot\n\\endlastfoot\n"
+                } else {
+                    "\\endfoot\n\\hline\n\\endlastfoot\n"
+                };
+
                 out.push_str(&format!(
                     "\\begingroup\n\
                      \\singlespacing\n\
@@ -1123,7 +1212,7 @@ fn render_blocks(
                      \\hyphenpenalty=50\\exhyphenpenalty=50\n\
                      \\setlength{{\\tabcolsep}}{{{tabcolsep_pt:.1}pt}}\n\
                      \\renewcommand{{\\arraystretch}}{{1.2}}\n\
-                     \\setlength{{\\LTpre}}{{0.6\\baselineskip}}\n\
+                     \\setlength{{\\LTpre}}{{0.8\\baselineskip}}\n\
                      \\setlength{{\\LTpost}}{{0.8\\baselineskip}}\n\
                      {pre_table_anchor}\
                      \\begin{{longtable}}{{{col_specs}}}\n\
@@ -1134,20 +1223,24 @@ fn render_blocks(
                      {cont_cap_row}\
                      {hdr_row} \\\\\n\
                      \\hline\n\
-                     \\endhead\n"
+                     \\endhead\n\
+                     {last_foot}"
                 ));
 
                 let keep_short_together = parsed_rows.len() <= 3;
                 for (r_idx, row) in parsed_rows.iter().enumerate() {
+                    if r_idx > 0 {
+                        out.push_str("\\hline\n");
+                    }
                     let cells_tex: Vec<String> = row
                         .iter()
                         .map(|c| render_inline(c, Some(refs), true, true, true, false))
                         .collect();
                     out.push_str(&cells_tex.join(" & "));
                     if keep_short_together && r_idx + 1 < parsed_rows.len() {
-                        out.push_str(" \\\\*\n\\hline\n");
+                        out.push_str(" \\\\*\n");
                     } else {
-                        out.push_str(" \\\\\n\\hline\n");
+                        out.push_str(" \\\\\n");
                     }
                 }
 
@@ -1180,7 +1273,7 @@ fn render_blocks(
                 };
                 let lbl_cmd = label
                     .as_ref()
-                    .map(|l| format!("\\hypertarget{{{l}}}{{}}"))
+                    .map(|l| format!("\\label{{{l}}}"))
                     .unwrap_or_default();
 
                 let mut toc_text = format!("ПРИЛОЖЕНИЕ {app_letter}");
@@ -1228,7 +1321,7 @@ fn render_blocks(
                     let rendered = render_inline(&clean, Some(refs), true, false, true, false);
                     let anchor = labels
                         .get(b_idx0)
-                        .map(|l| format!("\\phantomsection\\hypertarget{{{l}}}{{}}"))
+                        .map(|l| format!("\\phantomsection\\label{{{l}}}"))
                         .unwrap_or_default();
                     out.push_str(&format!("{anchor}{b_num}.\\hspace{{0.25em}}{rendered}\n\n"));
                 }
@@ -1356,7 +1449,8 @@ pub fn render_document(
 
     let preamble = r#"\documentclass[a4paper,14pt]{extarticle}
 \usepackage[left=30mm,right=15mm,top=20mm,bottom=20mm]{geometry}
-\usepackage{fontspec}
+\usepackage{amsmath}
+\usepackage{unicode-math}
 \usepackage{polyglossia}
 \setdefaultlanguage{russian}
 \setotherlanguage{english}
@@ -1377,9 +1471,14 @@ pub fn render_document(
   \setmonofont{Liberation Mono}[Scale=0.86]%
   \newfontfamily\cyrillicfonttt{Liberation Mono}[Scale=0.86]%
 }
+\IfFontExistsTF{texgyretermes-math.otf}{%
+  \setmathfont{texgyretermes-math.otf}%
+}{%
+  \IfFontExistsTF{TeX Gyre Termes Math}{%
+    \setmathfont{TeX Gyre Termes Math}%
+  }{}%
+}
 
-\usepackage{amsmath}
-\usepackage{amssymb}
 \usepackage{icomma}
 \usepackage{seqsplit}
 \usepackage{setspace}
@@ -1395,6 +1494,9 @@ pub fn render_document(
 \usepackage{tocloft}
 \usepackage[bottom,hang]{footmisc}
 \usepackage[hidelinks,unicode]{hyperref}
+
+% Reusable measurement box for GOST 7.32 auto-wrapping equations & RSA numbers
+\newsavebox{\gostEqBox}
 
 % Russian GOST math operators (compatible with both Obsidian \operatorname{...} and Russian TeX macros)
 \DeclareMathOperator{\tg}{tg}
@@ -1462,50 +1564,50 @@ pub fn render_document(
 }
 \makeatother
 
-% GOST Headings 1-4 (sticky via needspace + \nopagebreak)
+% GOST Headings 1-4 (sticky via needspace + \nopagebreak; #1 is \label{...})
 \newcommand{\gostHOneStruct}[2]{%
   \clearpage
   \phantomsection#1%
   \addcontentsline{toc}{section}{#2}%
   {\centering\singlespacing\textbf{#2}\par}%
-  \vspace{0.8\baselineskip}\nopagebreak[4]%
+  \vspace{1.0\baselineskip}\nopagebreak[4]%
 }
 \newcommand{\gostHOneNum}[2]{%
   \clearpage
   \phantomsection#1%
   \addcontentsline{toc}{section}{#2}%
   {\raggedright\singlespacing\hspace*{1.25cm}\textbf{#2}\par}%
-  \vspace{0.8\baselineskip}\nopagebreak[4]%
+  \vspace{1.0\baselineskip}\nopagebreak[4]%
 }
 \newcommand{\gostHTwo}[2]{%
   \needspace{4\baselineskip}%
-  \vspace{0.8\baselineskip}%
+  \vspace{1.0\baselineskip}%
   \phantomsection#1%
   \addcontentsline{toc}{subsection}{#2}%
   {\raggedright\singlespacing\hspace*{1.25cm}\textbf{#2}\par}%
-  \vspace{0.5\baselineskip}\nopagebreak[4]%
+  \vspace{0.7\baselineskip}\nopagebreak[4]%
 }
 \newcommand{\gostHThree}[2]{%
   \needspace{4\baselineskip}%
-  \vspace{0.6\baselineskip}%
+  \vspace{0.8\baselineskip}%
   \phantomsection#1%
   \addcontentsline{toc}{subsubsection}{#2}%
   {\raggedright\singlespacing\hspace*{1.25cm}\textit{#2}\par}%
-  \vspace{0.4\baselineskip}\nopagebreak[4]%
+  \vspace{0.6\baselineskip}\nopagebreak[4]%
 }
 \newcommand{\gostHFour}[2]{%
   \needspace{3\baselineskip}%
-  \vspace{0.5\baselineskip}%
+  \vspace{0.6\baselineskip}%
   \phantomsection#1%
   {\raggedright\singlespacing\hspace*{1.25cm}#2\par}%
-  \vspace{0.3\baselineskip}\nopagebreak[4]%
+  \vspace{0.4\baselineskip}\nopagebreak[4]%
 }
 
-% Equation spacing
-\setlength{\abovedisplayskip}{6pt}
-\setlength{\belowdisplayskip}{6pt}
-\setlength{\abovedisplayshortskip}{4pt}
-\setlength{\belowdisplayshortskip}{4pt}
+% Equation spacing (GOST 7.32 p. 6.7.1: ~1 blank line above and below)
+\setlength{\abovedisplayskip}{0.75\baselineskip}
+\setlength{\belowdisplayskip}{0.75\baselineskip}
+\setlength{\abovedisplayshortskip}{0.55\baselineskip}
+\setlength{\belowdisplayshortskip}{0.55\baselineskip}
 
 \begin{document}
 "#;

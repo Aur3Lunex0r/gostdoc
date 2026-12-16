@@ -3,7 +3,9 @@ use std::path::Path;
 use crate::frontmatter::{interpolate_data, parse_frontmatter};
 use crate::generate_latex_from_str;
 use crate::lint::lint_markdown_str;
-use crate::math::{contains_long_number, prepare_latex_math, render_breakable_math};
+use crate::math::{
+    contains_long_number, prepare_latex_math, render_breakable_math, split_gost_display_equation,
+};
 use crate::parser::{parse_blocks, split_md_row, Block};
 use crate::refs::{collect_refs, Counters, RefRegistry};
 use crate::typography::{normalize_md_double_dashes, polish_gost_prose, MINUS, NBSP};
@@ -370,5 +372,122 @@ fn test_json_interpolation_percent_and_scientific() {
     assert!(out.contains(r"2{,}50\cdot 10^{-4}") || out.contains(r"2{,}50\cdot 10^{-04}"), "got: {out}");
     assert!(out.contains("9007199254740993"), "got: {out}");
 }
+
+#[test]
+fn test_cve_and_hyphenated_identifiers_not_grouped() {
+    assert_eq!(
+        polish_gost_prose("Уязвимость CVE-2026-63030 и тикет 2026-63030", false),
+        "Уязвимость CVE-2026-63030 и тикет 2026-63030"
+    );
+    assert_eq!(
+        polish_gost_prose("Код SN:123456, путь v1/987654, ключ key_543210", false),
+        "Код SN:123456, путь v1/987654, ключ key_543210"
+    );
+    // Standalone negative 5+ digit numbers still get Unicode minus + NBSP grouping
+    assert_eq!(
+        polish_gost_prose("Смещение -100000 Гц и число 123456", false),
+        format!("Смещение {MINUS}100{NBSP}000{NBSP}Гц и число 123{NBSP}456")
+    );
+}
+
+#[test]
+fn test_parser_empty_lines_invisible_chars_and_post_table_caption() {
+    let md = "\u{FEFF}\n\u{200B}   \nАбзац 1.\n\n\u{2060}\nАбзац 2.\n\n$$\na = 1\n\n+ 2\n$$ {#eq:e1}\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n: Таблица после пустой строки {#tbl:after}\n";
+    let blocks = parse_blocks(md);
+    assert_eq!(blocks.len(), 4, "got blocks: {blocks:?}");
+    assert!(matches!(&blocks[0], Block::Para { text, .. } if text == "Абзац 1."));
+    assert!(matches!(&blocks[1], Block::Para { text, .. } if text == "Абзац 2."));
+    assert!(
+        matches!(&blocks[2], Block::Equation { expr, id, .. } if expr == "a = 1\n+ 2" && id.as_deref() == Some("e1"))
+    );
+    assert!(
+        matches!(&blocks[3], Block::Table { caption, id, .. } if caption.as_deref() == Some("Таблица после пустой строки") && id.as_deref() == Some("after"))
+    );
+}
+
+#[test]
+fn test_gost_display_equation_auto_wrap_and_breakable_spacing() {
+    // GOST 7.32 p. 6.7.3: \cdot becomes \times at break point and repeats on next line
+    let long_mul = r"P_{\text{прием}} = P_{\text{пер}} \cdot G_{\text{пер}} \cdot G_{\text{прием}} \cdot \frac{\lambda^2}{(4 \pi R)^2} \cdot \eta_{\text{сист}} \cdot K_{\text{пог}} \cdot K_{\text{атм}}";
+    let wrapped = split_gost_display_equation(long_mul).expect("should split long equation");
+    assert!(wrapped.contains(r"\begin{gathered}"), "got: {wrapped}");
+    assert!(wrapped.contains(r"\times \\"), "expected \\times before break, got: {wrapped}");
+    assert!(wrapped.contains("\n\\times "), "expected repeated \\times after break, got: {wrapped}");
+
+    // Relation break repeats '=' on the next line
+    let long_eq = r"S_{\text{общ}} = S_{\text{полезн}} + S_{\text{шум}} = 12{,}45 + 3{,}18";
+    let wrapped_eq = split_gost_display_equation(long_eq).expect("should split at '='");
+    assert!(wrapped_eq.contains("= \\\\"), "got: {wrapped_eq}");
+    assert!(wrapped_eq.contains("\n= "), "got: {wrapped_eq}");
+
+    // Relation/script spacing in breakable RSA math
+    let rsa_pow = "C = 117776232531006006064755686886924675223958031251942640095463419984^{65537}";
+    let flow = render_breakable_math(rsa_pow);
+    assert!(flow.contains(r"\hspace{0.28em}\seqsplit{117776232531006006064755686886924675223958031251942640095463419984}"), "got: {flow}");
+    assert!(flow.contains(r"\nolinebreak${}^{65537}$"), "got: {flow}");
+}
+
+#[test]
+fn test_latex_no_hypertarget_unicode_math_and_table_polish() {
+    let md = concat!(
+        "---\npreset: none\n---\n",
+        "# ВВЕДЕНИЕ\n",
+        "Перед формулой (@eq:long) и (@eq:rsa) для таблицы @tbl:t1:\n\n",
+        "$$ P_{out} = A_1 + A_2 + A_3 + A_4 + A_5 + A_6 + A_7 + A_8 + A_9 + A_{10} $$ {#eq:long}\n\n",
+        "$$ n = 117776232531006006064755686886924675223958031251942640095463419984 $$ {#eq:rsa}\n\n",
+        ": Таблица результатов {#tbl:t1}\n\n",
+        "| № | Показатель |\n",
+        "| --- | --- |\n",
+        "| 1 | CVE-2026-63030 |\n",
+        "| 2 | 12.5 дБ |\n",
+    );
+    let tex = generate_latex_from_str(md, Path::new(".")).unwrap();
+
+    // No \hypertarget anywhere (fixes phantom blank lines and enables \hyperref[label])
+    assert!(!tex.contains(r"\hypertarget"), "found forbidden \\hypertarget in .tex");
+    assert!(tex.contains(r"\label{gost-ref-eq-"), "missing \\label for equation");
+    assert!(tex.contains(r"\label{gost-ref-tbl-"), "missing \\label for table");
+
+    // Times-compatible unicode-math loaded before icomma
+    let um_pos = tex.find(r"\usepackage{unicode-math}").expect("missing unicode-math");
+    let ic_pos = tex.find(r"\usepackage{icomma}").expect("missing icomma");
+    assert!(um_pos < ic_pos, "unicode-math must be loaded before icomma");
+    assert!(tex.contains("texgyretermes-math.otf"));
+
+    // Paragraph attached directly to equation without blank line (no phantom empty line above equation)
+    assert!(tex.contains(":\\nopagebreak[4]%\n\\sbox{\\gostEqBox}"));
+
+    // Table uses m{...} header cells and GOST \endfoot / \hline\endlastfoot
+    assert!(tex.contains(r">\centering\arraybackslash}m{\dimexpr") || tex.contains(r"{\centering\arraybackslash}m{\dimexpr"));
+    assert!(tex.contains("\\endfoot\n\\hline\n\\endlastfoot\n"));
+    // CVE preserved intact in table
+    assert!(tex.contains("CVE-2026-63030"));
+}
+
+#[test]
+fn test_lint_structural_gost_rules() {
+    let md = concat!(
+        "---\n",
+        "preset: urfu_irit_rtf\n",
+        "title: \"[НАИМЕНОВАНИЕ ТЕМЫ]\"\n",
+        "---\n",
+        "# ТЕСТ\n",
+        "Где находится сервер? Этот обычный вопрос не является экспликацией.\n\n",
+        "Ссылка с двойными скобками на формулу ((1)) и заглушка [ВСТАВКА ФОРМУЛЫ].\n\n",
+        "$$ x = 1 $$ {#eq:x}\n\n",
+        "Где $x$ – переменная.\n\n",
+        "где: $y$ – неверно с двоеточием.\n\n",
+        "а) допустимый пункт;\n",
+        "ё) запрещённая буква перечисления.\n",
+    );
+    let errs = lint_markdown_str(md, Path::new("."));
+    assert!(errs.iter().any(|e| e.contains("[PLACEHOLDER]") && e.contains("[НАИМЕНОВАНИЕ ТЕМЫ]")), "errs: {errs:?}");
+    assert!(errs.iter().any(|e| e.contains("[PLACEHOLDER]") && e.contains("[ВСТАВКА ФОРМУЛЫ]")), "errs: {errs:?}");
+    assert!(errs.iter().any(|e| e.contains("[EQREF]") && e.contains("((1))")), "errs: {errs:?}");
+    assert!(errs.iter().any(|e| e.contains("[WHERE]") && e.contains("строчного слова")), "errs: {errs:?}");
+    assert!(errs.iter().any(|e| e.contains("[WHERE]") && e.contains("двоеточие")), "errs: {errs:?}");
+    assert!(errs.iter().any(|e| e.contains("[LIST]") && e.contains("ё)")), "errs: {errs:?}");
+}
+
 
 

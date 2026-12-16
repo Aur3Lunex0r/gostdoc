@@ -151,6 +151,12 @@ fn expand_tabs(line: &str, tab_size: usize) -> String {
     out
 }
 
+fn trim_md_line(line: &str) -> &str {
+    line.trim()
+        .trim_matches(|c| matches!(c, '\u{FEFF}' | '\u{200B}' | '\u{2060}'))
+        .trim()
+}
+
 /// Parses Obsidian / GOST-MD body text into structured blocks.
 pub fn parse_blocks(body: &str) -> Vec<Block> {
     let lines: Vec<&str> = body.lines().collect();
@@ -160,7 +166,7 @@ pub fn parse_blocks(body: &str) -> Vec<Block> {
 
     while i < n {
         let ln = lines[i];
-        let mut st = ln.trim();
+        let mut st = trim_md_line(ln);
 
         if st.is_empty() {
             i += 1;
@@ -321,7 +327,9 @@ pub fn parse_blocks(body: &str) -> Vec<Block> {
                         i += 1;
                         break;
                     }
-                    eq_lines.push(lines[i].to_string());
+                    if !cur_st.is_empty() {
+                        eq_lines.push(lines[i].to_string());
+                    }
                     i += 1;
                 }
                 (eq_lines.join("\n").trim().to_string(), found_id)
@@ -468,13 +476,19 @@ pub fn parse_blocks(body: &str) -> Vec<Block> {
                     break;
                 }
             }
-            // Optional caption right after table (`: Caption {#tbl:id}`)
-            if pending_tbl_caption.is_none() && i < n {
-                let nxt = lines[i].trim();
-                if let Some(post) = TCAP_COLON_RX.captures(nxt) {
-                    pending_tbl_caption = Some(post[1].trim().trim_end_matches('.').to_string());
-                    pending_tbl_id = post.get(2).map(|m| m.as_str().to_string());
-                    i += 1;
+            // Optional caption right after table (`: Caption {#tbl:id}`), allowing blank lines
+            if pending_tbl_caption.is_none() {
+                let mut k = i;
+                while k < n && trim_md_line(lines[k]).is_empty() {
+                    k += 1;
+                }
+                if k < n {
+                    let nxt = trim_md_line(lines[k]);
+                    if let Some(post) = TCAP_COLON_RX.captures(nxt) {
+                        pending_tbl_caption = Some(post[1].trim().trim_end_matches('.').to_string());
+                        pending_tbl_id = post.get(2).map(|m| m.as_str().to_string());
+                        i = k + 1;
+                    }
                 }
             }
             blocks.push(Block::Table {

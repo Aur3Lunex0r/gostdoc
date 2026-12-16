@@ -9,6 +9,7 @@ use crate::parser::{find_obsidian_image, parse_blocks, Block};
 use crate::refs::{collect_refs, Counters, RefRegistry};
 
 static FORBIDDEN_APP_LETTERS: &[char] = &['Ё', 'З', 'Й', 'О', 'Ч', 'Ъ', 'Ы', 'Ь'];
+static FORBIDDEN_LIST_LETTERS: &[char] = &['ё', 'з', 'й', 'о', 'ч', 'ъ', 'ы', 'ь'];
 
 static REF_EXPLICIT_RX: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"@(eq|fig|tbl|sec|app):([A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)*)").unwrap()
@@ -25,6 +26,16 @@ static SINGLE_EQ_RX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^\$\$(.+?)\$\$\s*(?:\{#eq:[^}]+\})?\s*$").unwrap());
 static MULTI_EQ_END_RX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^.*?\$\$\s*(?:\{#eq:[A-Za-z0-9_:-]+\})?\s*$").unwrap());
+static DOUBLE_EQ_PAREN_RX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\(\((?:[А-ЯЁA-Z]\.)?\d+(?:\.\d+)?\)\)").unwrap());
+static PLACEHOLDER_RX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?i)\[(?:Место для вставки[^\]]*|ВСТАВКА\s+[^\]]*|ЗАДАСТ ПОЛЬЗОВАТЕЛЬ[^\]]*|ПРОБЕЛ В ИСТОЧНИКАХ[^\]]*|Вид работы|Номер работы|НАИМЕНОВАНИЕ ТЕМЫ[^\]]*|значения фиксируются[^\]]*|со стенда выписываются[^\]]*)\]",
+    )
+    .unwrap()
+});
+static WHERE_COLON_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(?:[Гг]де)\s*:").unwrap());
+static WHERE_CAP_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"^Где[\s\u{00A0}]").unwrap());
 
 /// Structural / build-integrity linter ONLY.
 /// Intentionally does NOT police prose content, pronouns ("я"/"мы"), abbreviations,
@@ -76,8 +87,28 @@ pub fn lint_markdown_str(raw: &str, base_dir: &Path) -> Vec<String> {
         }
     }
 
-    // 6. Verify image paths, ГОСТ appendix letters, and cross-reference targets
+    // 6. Verify frontmatter placeholders, image paths, GOST structural rules, and cross-reference targets
     let mut reported_missing = HashSet::new();
+    for field in [
+        meta.work.as_deref(),
+        meta.title.as_deref(),
+        meta.discipline.as_deref(),
+        meta.school.as_deref(),
+        meta.department.as_deref(),
+        meta.teacher.as_deref(),
+        meta.city.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        check_placeholders(field, &mut errors, &mut reported_missing);
+    }
+    for st in meta.students_list() {
+        check_placeholders(&st, &mut errors, &mut reported_missing);
+    }
+    for gr in meta.groups_list(0) {
+        check_placeholders(&gr, &mut errors, &mut reported_missing);
+    }
     check_blocks(&blocks, &registry, base_dir, &mut errors, &mut reported_missing);
 
     errors
@@ -163,18 +194,42 @@ fn check_delimiters(body: &str, fm_offset: usize, errors: &mut Vec<String>) {
     }
 }
 
+fn check_placeholders(text: &str, errors: &mut Vec<String>, reported: &mut HashSet<String>) {
+    for m in PLACEHOLDER_RX.find_iter(text) {
+        let stub = m.as_str().to_string();
+        let key = format!("ph:{stub}");
+        if reported.insert(key) {
+            errors.push(format!(
+                "[PLACEHOLDER] Обнаружена незаполненная заглушка шаблона: '{stub}'."
+            ));
+        }
+    }
+}
+
 fn check_inline_refs(
     text: &str,
     refs: &RefRegistry,
     errors: &mut Vec<String>,
     reported: &mut HashSet<String>,
 ) {
-    // Strip inline code and inline math so we don't flag @decorators or regexes
+    // Strip inline code and inline math so we don't flag @decorators, regexes, or code examples
     let no_code = CODE_INLINE_RX.replace_all(text, " ");
     let cleaned = MATH_INLINE_RX.replace_all(&no_code, " ");
 
     // Strip footnote definitions `[^id]:`
     let cleaned_no_fndef = FN_DEF_PREFIX_RX.replace(&cleaned, " ");
+
+    check_placeholders(&cleaned_no_fndef, errors, reported);
+
+    for m in DOUBLE_EQ_PAREN_RX.find_iter(&cleaned_no_fndef) {
+        let tok = m.as_str().to_string();
+        let key = format!("eqp:{tok}");
+        if reported.insert(key) {
+            errors.push(format!(
+                "[EQREF] Двойные скобки в ссылке на формулу '{tok}' (используйте одиночные скобки, например '(1)')."
+            ));
+        }
+    }
 
     for caps in REF_EXPLICIT_RX.captures_iter(&cleaned_no_fndef) {
         let kind = &caps[1];
@@ -211,6 +266,25 @@ fn check_inline_refs(
     }
 }
 
+fn check_where_line(line: &str, errors: &mut Vec<String>, reported: &mut HashSet<String>) {
+    let st = line.trim();
+    if WHERE_COLON_RX.is_match(st) {
+        if reported.insert("where:colon".to_string()) {
+            errors.push(
+                "[WHERE] По ГОСТ 7.32–2017 (п. 6.7.2) после слова «где» в экспликации формулы двоеточие не ставится."
+                    .to_string(),
+            );
+        }
+    } else if WHERE_CAP_RX.is_match(st) {
+        if reported.insert("where:cap".to_string()) {
+            errors.push(
+                "[WHERE] По ГОСТ 7.32–2017 (п. 6.7.2) экспликация формулы начинается со строчного слова «где» без абзацного отступа."
+                    .to_string(),
+            );
+        }
+    }
+}
+
 fn check_blocks(
     blocks: &[Block],
     refs: &RefRegistry,
@@ -218,20 +292,57 @@ fn check_blocks(
     errors: &mut Vec<String>,
     reported: &mut HashSet<String>,
 ) {
+    let mut prev_was_eq = false;
     for blk in blocks {
         match blk {
-            Block::Heading { title, .. } => check_inline_refs(title, refs, errors, reported),
-            Block::FootnoteDef { text, .. } => check_inline_refs(text, refs, errors, reported),
-            Block::Para { text, .. } => check_inline_refs(text, refs, errors, reported),
+            Block::Heading { title, .. } => {
+                check_inline_refs(title, refs, errors, reported);
+                prev_was_eq = false;
+            }
+            Block::FootnoteDef { text, .. } => {
+                check_inline_refs(text, refs, errors, reported);
+            }
+            Block::Equation { .. } => {
+                prev_was_eq = true;
+            }
+            Block::Para { text, .. } => {
+                if prev_was_eq {
+                    check_where_line(text, errors, reported);
+                } else if WHERE_COLON_RX.is_match(text.trim()) {
+                    check_where_line(text, errors, reported);
+                }
+                check_inline_refs(text, refs, errors, reported);
+                prev_was_eq = false;
+            }
             Block::Where { lines } => {
+                if let Some(first) = lines.first() {
+                    check_where_line(first, errors, reported);
+                }
                 for ln in lines {
                     check_inline_refs(ln, refs, errors, reported);
                 }
+                prev_was_eq = false;
             }
             Block::List { items } => {
                 for item in items {
+                    if let Some(letter_str) = item.marker.strip_suffix(')') {
+                        let mut chars = letter_str.chars();
+                        if let (Some(ch), None) = (chars.next(), chars.next()) {
+                            let lower = ch.to_lowercase().next().unwrap_or(ch);
+                            if FORBIDDEN_LIST_LETTERS.contains(&lower) {
+                                let key = format!("list:{lower}");
+                                if reported.insert(key) {
+                                    errors.push(format!(
+                                        "[LIST] Запрещённая буква перечисления '{})' по ГОСТ 7.32–2017 п. 6.4.6 (исключены ё, з, й, о, ч, ъ, ы, ь).",
+                                        letter_str
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     check_inline_refs(&item.text, refs, errors, reported);
                 }
+                prev_was_eq = false;
             }
             Block::Table {
                 header,
@@ -246,6 +357,7 @@ fn check_blocks(
                 for r in rows {
                     check_inline_refs(r, refs, errors, reported);
                 }
+                prev_was_eq = false;
             }
             Block::Image {
                 target,
@@ -260,9 +372,11 @@ fn check_blocks(
                 if let Some(exp) = explication {
                     check_inline_refs(exp, refs, errors, reported);
                 }
+                prev_was_eq = false;
             }
             Block::Landscape { blocks: inner } => {
                 check_blocks(inner, refs, base_dir, errors, reported);
+                prev_was_eq = false;
             }
             Block::Appendix {
                 letter,
@@ -277,8 +391,11 @@ fn check_blocks(
                     }
                 }
                 check_blocks(inner, refs, base_dir, errors, reported);
+                prev_was_eq = false;
             }
-            _ => {}
+            _ => {
+                prev_was_eq = false;
+            }
         }
     }
 }

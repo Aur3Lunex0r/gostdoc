@@ -20,20 +20,37 @@ FROM debian:bookworm-slim AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    texlive-xetex \
-    texlive-lang-cyrillic \
-    texlive-latex-recommended \
-    texlive-latex-extra \
-    texlive-fonts-recommended \
-    texlive-science \
-    fonts-liberation \
-    fontconfig \
-    && rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+        sed -i '/^Components:/ { /contrib/! s/$/ contrib/; }' /etc/apt/sources.list.d/debian.sources; \
+    elif [ -f /etc/apt/sources.list ]; then \
+        sed -i '/contrib/! s/ main/ main contrib/g' /etc/apt/sources.list; \
+    fi; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        ca-certificates \
+        debconf-utils \
+        cabextract \
+        fontconfig; \
+    echo "ttf-mscorefonts-installer msttcorefonts/accepted-mscorefonts-eula select true" | debconf-set-selections; \
+    apt-get install -y --no-install-recommends \
+        ttf-mscorefonts-installer \
+        texlive-xetex \
+        texlive-lang-cyrillic \
+        texlive-latex-recommended \
+        texlive-latex-extra \
+        texlive-fonts-recommended \
+        texlive-science \
+        fonts-texgyre-math \
+        fonts-liberation; \
+    rm -rf /var/lib/apt/lists/*
 
-# Optional: drop genuine Times New Roman / Courier New .ttf files into ./fonts/ before build
+# Optional: custom .ttf overrides in ./fonts/ (genuine Times New Roman, Courier New & TeX Gyre Termes Math are installed above)
 COPY fonts /usr/local/share/fonts/custom/
-RUN fc-cache -fv
+RUN fc-cache -fv \
+    && fc-list : family | grep -Fq "Times New Roman" \
+    && fc-list : family | grep -Fq "Courier New" \
+    && fc-list : family | grep -Fq "TeX Gyre Termes Math"
 
 COPY --from=builder /src/target/release/gostdoc /usr/local/bin/gostdoc
 

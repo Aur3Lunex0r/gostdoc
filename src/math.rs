@@ -418,24 +418,97 @@ pub fn render_breakable_math(expr: &str) -> String {
         return format!("${}$", prepare_latex_math(trimmed));
     };
 
+    let rel_tail = |s: &str| -> bool {
+        let t = s.trim_end();
+        t.ends_with('=')
+            || t.ends_with('<')
+            || t.ends_with('>')
+            || t.ends_with(r"\approx")
+            || t.ends_with(r"\equiv")
+            || t.ends_with(r"\le")
+            || t.ends_with(r"\leq")
+            || t.ends_with(r"\ge")
+            || t.ends_with(r"\geq")
+            || t.ends_with(r"\neq")
+            || t.ends_with(r"\ne")
+    };
+    let rel_head = |s: &str| -> bool {
+        let t = s.trim_start();
+        t.starts_with('=')
+            || t.starts_with('<')
+            || t.starts_with('>')
+            || t.starts_with(r"\approx")
+            || t.starts_with(r"\equiv")
+            || t.starts_with(r"\le")
+            || t.starts_with(r"\leq")
+            || t.starts_with(r"\ge")
+            || t.starts_with(r"\geq")
+            || t.starts_with(r"\neq")
+            || t.starts_with(r"\ne")
+    };
+    let bin_tail = |s: &str| -> bool {
+        let t = s.trim_end();
+        t.ends_with('+')
+            || t.ends_with('-')
+            || t.ends_with(r"\cdot")
+            || t.ends_with(r"\times")
+            || t.ends_with(r"\pm")
+            || t.ends_with(r"\mp")
+    };
+    let bin_head = |s: &str| -> bool {
+        let t = s.trim_start();
+        t.starts_with('+')
+            || t.starts_with('-')
+            || t.starts_with(r"\cdot")
+            || t.starts_with(r"\times")
+            || t.starts_with(r"\pm")
+            || t.starts_with(r"\mp")
+    };
+
     let mut out = String::new();
     for (idx, (is_num, val)) in segs.iter().enumerate() {
         if *is_num {
-            if idx > 0 {
-                out.push_str(r"\hspace{0.22em}");
-            }
             out.push_str(r"\seqsplit{");
             out.push_str(val);
             out.push('}');
-            if idx + 1 < segs.len() {
-                out.push_str(r"\hspace{0.22em}");
-            }
         } else {
             let norm = prepare_latex_math(val);
-            if !norm.is_empty() {
-                out.push('$');
-                out.push_str(&norm);
-                out.push('$');
+            if norm.is_empty() {
+                continue;
+            }
+            let prev_is_num = idx > 0 && segs[idx - 1].0;
+            let next_is_num = idx + 1 < segs.len() && segs[idx + 1].0;
+
+            let starts_script = norm.starts_with('^') || norm.starts_with('_');
+            if prev_is_num {
+                if starts_script {
+                    out.push_str(r"\nolinebreak");
+                } else if rel_head(&norm) {
+                    out.push_str(r"\hspace{0.28em}");
+                } else if bin_head(&norm) {
+                    out.push_str(r"\hspace{0.22em}");
+                } else if !norm.starts_with(',') && !norm.starts_with(';') && !norm.starts_with(')') && !norm.starts_with(']') {
+                    out.push_str(r"\hspace{0.18em}");
+                }
+            }
+
+            out.push('$');
+            if starts_script && prev_is_num {
+                out.push_str("{}");
+            }
+            out.push_str(&norm);
+            out.push('$');
+
+            if next_is_num {
+                if rel_tail(&norm) {
+                    out.push_str(r"\hspace{0.28em}");
+                } else if bin_tail(&norm) {
+                    out.push_str(r"\hspace{0.22em}");
+                } else if norm.ends_with(',') || norm.ends_with(';') {
+                    out.push_str(r"\hspace{0.17em}");
+                } else if !norm.ends_with('(') && !norm.ends_with('[') {
+                    out.push_str(r"\hspace{0.18em}");
+                }
             }
         }
     }
@@ -476,4 +549,272 @@ pub fn has_top_level_linebreak(expr: &str) -> bool {
         i += 1;
     }
     false
+}
+
+/// Splits a prepared LaTeX expression at top-level operators outside `{...}`, `\left...\right`,
+/// `\begin...\end`, and `(...)`/`[...]`.
+fn split_latex_top_level(expr: &str, include_binary: bool) -> (Vec<String>, Vec<String>) {
+    let chars: Vec<char> = expr.chars().collect();
+    let n = chars.len();
+    let mut parts: Vec<String> = Vec::new();
+    let mut ops: Vec<String> = Vec::new();
+    let mut buf = String::new();
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut lr_depth = 0usize;
+    let mut env_depth = 0usize;
+    let mut i = 0;
+
+    while i < n {
+        let ch = chars[i];
+        if ch == '\\' {
+            if i + 1 < n && chars[i + 1].is_ascii_alphabetic() {
+                let start = i;
+                i += 1;
+                while i < n && chars[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                let cmd: String = chars[start..i].iter().collect();
+                match cmd.as_str() {
+                    r"\left" => {
+                        lr_depth += 1;
+                        buf.push_str(&cmd);
+                        continue;
+                    }
+                    r"\right" => {
+                        lr_depth = lr_depth.saturating_sub(1);
+                        buf.push_str(&cmd);
+                        continue;
+                    }
+                    r"\begin" => {
+                        env_depth += 1;
+                        buf.push_str(&cmd);
+                        continue;
+                    }
+                    r"\end" => {
+                        env_depth = env_depth.saturating_sub(1);
+                        buf.push_str(&cmd);
+                        continue;
+                    }
+                    _ => {}
+                }
+                let is_rel_cmd = matches!(
+                    cmd.as_str(),
+                    r"\approx" | r"\equiv" | r"\le" | r"\leq" | r"\ge" | r"\geq" | r"\neq" | r"\ne"
+                );
+                let is_bin_cmd = include_binary
+                    && matches!(cmd.as_str(), r"\cdot" | r"\times" | r"\pm" | r"\mp");
+                if brace_depth == 0
+                    && paren_depth == 0
+                    && lr_depth == 0
+                    && env_depth == 0
+                    && (is_rel_cmd || is_bin_cmd)
+                {
+                    let left = buf.trim().to_string();
+                    if !left.is_empty() {
+                        parts.push(left);
+                        ops.push(cmd);
+                        buf.clear();
+                        continue;
+                    }
+                }
+                buf.push_str(&cmd);
+                continue;
+            } else if i + 1 < n {
+                buf.push(ch);
+                buf.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+        }
+
+        if ch == '{' {
+            brace_depth += 1;
+            buf.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            buf.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '(' || ch == '[' {
+            paren_depth += 1;
+            buf.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == ')' || ch == ']' {
+            paren_depth = paren_depth.saturating_sub(1);
+            buf.push(ch);
+            i += 1;
+            continue;
+        }
+
+        if brace_depth == 0 && paren_depth == 0 && lr_depth == 0 && env_depth == 0 {
+            let is_rel_ch = ch == '=';
+            let is_bin_ch = include_binary && (ch == '+' || ch == '-');
+            if is_rel_ch || is_bin_ch {
+                let prev_trim = buf.trim_end();
+                let unary = is_bin_ch
+                    && (prev_trim.is_empty()
+                        || prev_trim.ends_with('=')
+                        || prev_trim.ends_with('+')
+                        || prev_trim.ends_with('-')
+                        || prev_trim.ends_with(',')
+                        || prev_trim.ends_with('<')
+                        || prev_trim.ends_with('>'));
+                let compound_eq = is_rel_ch
+                    && ((i > 0 && matches!(chars[i - 1], '<' | '>' | '!' | ':' | '='))
+                        || (i + 1 < n && matches!(chars[i + 1], '=' | '>')));
+                if !unary && !compound_eq && !prev_trim.is_empty() {
+                    parts.push(prev_trim.to_string());
+                    ops.push(ch.to_string());
+                    buf.clear();
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+
+        buf.push(ch);
+        i += 1;
+    }
+
+    let tail = buf.trim().to_string();
+    if !tail.is_empty() {
+        parts.push(tail);
+    } else if let Some(last_op) = ops.pop() {
+        if let Some(last_part) = parts.last_mut() {
+            last_part.push(' ');
+            last_part.push_str(&last_op);
+        }
+    }
+    (parts, ops)
+}
+
+fn approx_math_visual_len(s: &str) -> usize {
+    let mut score = 0usize;
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    let mut i = 0;
+    while i < n {
+        if chars[i] == '\\' {
+            i += 1;
+            while i < n && chars[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            score += 2;
+        } else if matches!(chars[i], '{' | '}' | '^' | '_') {
+            i += 1;
+        } else {
+            score += 1;
+            i += 1;
+        }
+    }
+    score
+}
+
+fn pack_gost_lines(parts: &[String], ops: &[String], target_len: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = parts[0].clone();
+    let mut cur_len = approx_math_visual_len(&cur);
+
+    for idx in 0..ops.len() {
+        let op_in = &ops[idx];
+        // GOST 7.32-2017 p. 6.7.3: multiplication break uses \times instead of \cdot
+        let op_brk = if op_in == r"\cdot" {
+            r"\times"
+        } else {
+            op_in.as_str()
+        };
+        let nxt = &parts[idx + 1];
+        let add_len = 3 + approx_math_visual_len(nxt);
+        if cur_len + add_len <= target_len {
+            cur.push(' ');
+            cur.push_str(op_in);
+            cur.push(' ');
+            cur.push_str(nxt);
+            cur_len += add_len;
+        } else {
+            lines.push(format!("{cur} {op_brk}"));
+            cur = format!("{op_brk} {nxt}");
+            cur_len = 2 + approx_math_visual_len(nxt);
+        }
+    }
+    lines.push(cur);
+    lines
+}
+
+/// Builds a GOST 7.32-2017 p. 6.7.3 multi-line `gathered` fallback for a single-line display equation
+/// by splitting at top-level relations first (or binary operators) and repeating the operator at line breaks.
+/// Returns `None` if the expression has no top-level split points.
+pub fn split_gost_display_equation(math_body: &str) -> Option<String> {
+    if has_alignment_env(math_body) || has_top_level_linebreak(math_body) {
+        return None;
+    }
+    let target_len = 54usize;
+    let (rel_parts, rel_ops) = split_latex_top_level(math_body, false);
+    let (all_parts, all_ops) = split_latex_top_level(math_body, true);
+
+    if rel_parts.len() <= 1 && all_parts.len() <= 1 {
+        return None;
+    }
+
+    let chosen = if rel_parts.len() > 1 {
+        let rel_lines = pack_gost_lines(&rel_parts, &rel_ops, target_len);
+        let max_rel = rel_lines
+            .iter()
+            .map(|l| approx_math_visual_len(l))
+            .max()
+            .unwrap_or(0);
+        if rel_lines.len() > 1 && max_rel <= target_len + 10 {
+            rel_lines
+        } else if all_parts.len() > 1 {
+            pack_gost_lines(&all_parts, &all_ops, target_len)
+        } else {
+            rel_lines
+        }
+    } else {
+        pack_gost_lines(&all_parts, &all_ops, target_len)
+    };
+
+    if chosen.len() <= 1 {
+        // Force a clean split near the midpoint so the overflow branch truly wraps if XeLaTeX measures overflow
+        let (p, o) = if rel_parts.len() > 1 {
+            (rel_parts, rel_ops)
+        } else {
+            (all_parts, all_ops)
+        };
+        let mid = o.len() / 2;
+        let op_brk = if o[mid] == r"\cdot" {
+            r"\times"
+        } else {
+            o[mid].as_str()
+        };
+        let mut lhs = p[0].clone();
+        for k in 0..mid {
+            lhs.push(' ');
+            lhs.push_str(&o[k]);
+            lhs.push(' ');
+            lhs.push_str(&p[k + 1]);
+        }
+        let mut rhs = p[mid + 1].clone();
+        for k in (mid + 1)..o.len() {
+            rhs.push(' ');
+            rhs.push_str(&o[k]);
+            rhs.push(' ');
+            rhs.push_str(&p[k + 1]);
+        }
+        return Some(format!(
+            "\\begin{{gathered}}\n{lhs} {op_brk} \\\\\n{op_brk} {rhs}\n\\end{{gathered}}"
+        ));
+    }
+
+    Some(format!(
+        "\\begin{{gathered}}\n{}\n\\end{{gathered}}",
+        chosen.join(" \\\\\n")
+    ))
 }

@@ -319,21 +319,21 @@ fn group_large_numbers_in_prose(s: &str) -> String {
     let mut i = 0;
     while i < n {
         if chars[i].is_ascii_digit() {
+            // Note: unary negative numbers have already been converted from ASCII '-' to MINUS (U+2212),
+            // so any remaining ASCII '-' before a digit belongs to an identifier/code (e.g. CVE-2026-63030, РИ-341003).
             let prev_is_sep = i > 0
-                && (chars[i - 1] == ','
-                    || chars[i - 1] == '.'
-                    || chars[i - 1].is_alphabetic()
-                    || chars[i - 1] == '_');
-            let prev_is_code_hyphen =
-                i >= 2 && chars[i - 1] == '-' && chars[i - 2].is_alphabetic();
+                && (matches!(chars[i - 1], ',' | '.' | '_' | '-' | '/' | ':')
+                    || chars[i - 1].is_alphabetic());
             let start = i;
             while i < n && chars[i].is_ascii_digit() {
                 i += 1;
             }
-            let next_is_ident = i < n && (chars[i].is_alphabetic() || chars[i] == '_');
+            let next_is_ident = i < n
+                && (chars[i].is_alphabetic()
+                    || chars[i] == '_'
+                    || (chars[i] == '-' && i + 1 < n && chars[i + 1].is_alphanumeric()));
             let run: String = chars[start..i].iter().collect();
             if !prev_is_sep
-                && !prev_is_code_hyphen
                 && !next_is_ident
                 && run.len() >= 5
                 && run.len() < LONG_NUM_MIN
