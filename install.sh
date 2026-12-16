@@ -50,7 +50,12 @@ install_file() {
   local dst_dir
   dst_dir="$(dirname "$dst")"
 
-  if [[ -d "$dst_dir" && -w "$dst_dir" ]] || [[ ! -d "$dst_dir" && -w "$(dirname "$dst_dir")" ]]; then
+  local probe="$dst_dir"
+  while [[ ! -e "$probe" && "$probe" != "/" ]]; do
+    probe="$(dirname "$probe")"
+  done
+
+  if [[ -w "$probe" ]]; then
     mkdir -p "$dst_dir"
     install -m 0755 "$src" "$dst"
   else
@@ -85,6 +90,9 @@ if [[ "$MODE" == "local" ]]; then
   if ! command -v cargo >/dev/null 2>&1; then
     echo "ERROR: Не найден cargo. Установите Rust или запустите без --local (через Docker)." >&2
     exit 1
+  fi
+  if ! command -v xelatex >/dev/null 2>&1; then
+    echo "WARNING: xelatex не найден в PATH — для сборки PDF потребуется установить texlive-xetex." >&2
   fi
   echo "[1/2] Сборка нативного бинарника Rust (cargo test + build --release)..."
   (cd "$SCRIPT_DIR" && cargo test --release && cargo build --release)

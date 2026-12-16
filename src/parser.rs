@@ -1,5 +1,7 @@
 use once_cell::sync::Lazy;
 use regex::Regex;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -84,7 +86,7 @@ pub enum Block {
 static FN_DEF_RX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^\[\^([A-Za-z0-9_-]+)\]:\s*(.+)$").unwrap());
 static FENCE_OPEN_RX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^(?:```|~~~)([A-Za-z0-9_+-]*)\s*$").unwrap());
+    Lazy::new(|| Regex::new(r"^(`{3,}|~{3,})([A-Za-z0-9_+-]*)\s*$").unwrap());
 static DIV_OPEN_RX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^:::([A-Za-z0-9_-]+)(.*)$").unwrap());
 static APP_ARG_RX: Lazy<Regex> = Lazy::new(|| {
@@ -99,8 +101,9 @@ static HEADING_RX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^(#{1,4})\s+(.+?)(?:\s*\{#([A-Za-z0-9_:-]+)\})?\s*$").unwrap());
 static WIKI_IMG_RX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^!\[\[([^\]]+)\]\](?:\s*\{([^}]*)\})?\s*$").unwrap());
-static MD_IMG_RX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^!\[([^\]]*)\]\(([^)]+)\)(?:\s*\{([^}]*)\})?\s*$").unwrap());
+static MD_IMG_RX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^!\[([^\]]*)\]\(((?:[^()\n]|\([^()\n]*\))+)\)(?:\s*\{([^}]*)\})?\s*$").unwrap()
+});
 static WIDTH_ONLY_RX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)^\d+(?:\.\d+)?(?:cm|mm|px|pt|in)?$").unwrap());
 static FIG_ID_ATTR_RX: Lazy<Regex> =
@@ -122,6 +125,10 @@ static TBL_SEP_LINE_RX: Lazy<Regex> =
 static LIST_ITEM_RX: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)^(?:([-*–])\s+|(\d+[.)]|[а-яёa-z]\))\s+)(.+)$").unwrap()
 });
+
+fn is_table_sep_line(s: &str) -> bool {
+    s.contains('-') && TBL_SEP_LINE_RX.is_match(s)
+}
 
 fn expand_tabs(line: &str, tab_size: usize) -> String {
     if !line.contains('\t') {
@@ -187,18 +194,23 @@ pub fn parse_blocks(body: &str) -> Vec<Block> {
             continue;
         }
 
-        // Fenced code blocks ```lang ... ``` or ~~~lang ... ~~~
+        // Fenced code blocks ```lang ... ``` or ~~~lang ... ~~~ (supports 3+ fence chars)
         if let Some(caps) = FENCE_OPEN_RX.captures(st) {
-            let fence_delim = if st.starts_with("```") { "```" } else { "~~~" };
-            let lang = caps[1].to_string();
+            let fence_str = &caps[1];
+            let fence_char = fence_str.chars().next().unwrap_or('`');
+            let fence_len = fence_str.len();
+            let lang = caps[2].to_string();
             i += 1;
             let mut code_lines = Vec::new();
-            while i < n && !lines[i].trim().starts_with(fence_delim) {
+            while i < n {
+                let cur_st = lines[i].trim();
+                let run = cur_st.chars().take_while(|&c| c == fence_char).count();
+                if run >= fence_len && cur_st[run..].trim().is_empty() {
+                    i += 1; // skip closing fence
+                    break;
+                }
                 code_lines.push(lines[i]);
                 i += 1;
-            }
-            if i < n {
-                i += 1; // skip closing fence
             }
             blocks.push(Block::Code {
                 lang,
@@ -281,7 +293,10 @@ pub fn parse_blocks(body: &str) -> Vec<Block> {
 
         // Display equations: $$ ... $$ {#eq:id} (single-line or multi-line)
         if st.starts_with("$$") {
-            let (expr, eq_id) = if let Some(caps) = EQ_SINGLE_RX.captures(st) {
+            let single_caps = EQ_SINGLE_RX
+                .captures(st)
+                .filter(|c| !c[1].contains("$$"));
+            let (expr, eq_id) = if let Some(caps) = single_caps {
                 i += 1;
                 (
                     caps[1].trim().to_string(),
@@ -421,7 +436,10 @@ pub fn parse_blocks(body: &str) -> Vec<Block> {
             while j < n && lines[j].trim().is_empty() {
                 j += 1;
             }
-            if j < n && lines[j].contains('|') {
+            if j + 1 < n
+                && lines[j].contains('|')
+                && is_table_sep_line(lines[j + 1].trim())
+            {
                 pending_tbl_caption = Some(tc[1].trim().trim_end_matches('.').to_string());
                 pending_tbl_id = tc.get(2).map(|m| m.as_str().to_string());
                 i = j;
@@ -430,14 +448,20 @@ pub fn parse_blocks(body: &str) -> Vec<Block> {
         }
 
         // Markdown table
-        if st.contains('|') && i + 1 < n && TBL_SEP_LINE_RX.is_match(lines[i + 1].trim()) {
+        if st.contains('|') && i + 1 < n && is_table_sep_line(lines[i + 1].trim()) {
             let header = st.to_string();
             let sep = lines[i + 1].trim().to_string();
             i += 2;
             let mut rows = Vec::new();
             while i < n {
                 let row_st = lines[i].trim();
-                if row_st.contains('|') && !row_st.starts_with('#') {
+                let is_other_block = row_st.starts_with('#')
+                    || row_st.starts_with("$$")
+                    || row_st.starts_with("```")
+                    || row_st.starts_with("~~~")
+                    || row_st.starts_with(":::")
+                    || row_st.starts_with("![");
+                if row_st.contains('|') && !is_other_block {
                     rows.push(row_st.to_string());
                     i += 1;
                 } else {
@@ -645,9 +669,11 @@ pub fn find_obsidian_image(target: &str, md_dir: &Path) -> Result<PathBuf> {
 }
 
 /// Reads PNG or JPEG pixel dimensions without external image crates (assuming 96 DPI -> cm).
+/// Reads only the first 64 KiB of the image file rather than loading the entire file into RAM.
 pub fn get_image_size_cm(img_path: &Path) -> Option<(f64, f64)> {
-    let data = std::fs::read(img_path).ok()?;
-    let slice = &data[..data.len().min(65536)];
+    let file = File::open(img_path).ok()?;
+    let mut slice = Vec::with_capacity(65536);
+    file.take(65536).read_to_end(&mut slice).ok()?;
 
     // PNG signature
     if slice.len() >= 24 && &slice[0..8] == b"\x89PNG\r\n\x1a\n" {
@@ -661,26 +687,41 @@ pub fn get_image_size_cm(img_path: &Path) -> Option<(f64, f64)> {
     // JPEG signature
     if slice.len() >= 4 && slice[0] == 0xFF && slice[1] == 0xD8 {
         let mut i = 2;
-        while i + 9 < slice.len() {
+        while i + 1 < slice.len() {
             if slice[i] != 0xFF {
                 break;
             }
-            let marker = slice[i + 1];
-            if matches!(marker, 0xC0 | 0xC1 | 0xC2) {
-                let h = u16::from_be_bytes([slice[i + 5], slice[i + 6]]) as f64;
-                let w = u16::from_be_bytes([slice[i + 7], slice[i + 8]]) as f64;
-                if w > 0.0 && h > 0.0 {
-                    return Some((w * 2.54 / 96.0, h * 2.54 / 96.0));
-                }
+            // Skip any legal 0xFF fill bytes before marker
+            while i < slice.len() && slice[i] == 0xFF {
+                i += 1;
+            }
+            if i >= slice.len() {
+                break;
+            }
+            let marker = slice[i];
+            i += 1;
+            // Standalone markers without length
+            if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+                continue;
             }
             if marker == 0xD9 || marker == 0xDA {
                 break;
             }
-            let seg_len = u16::from_be_bytes([slice[i + 2], slice[i + 3]]) as usize;
-            if seg_len < 2 {
+            if i + 2 > slice.len() {
                 break;
             }
-            i += 2 + seg_len;
+            let seg_len = u16::from_be_bytes([slice[i], slice[i + 1]]) as usize;
+            if seg_len < 2 || i + seg_len > slice.len() {
+                break;
+            }
+            if matches!(marker, 0xC0 | 0xC1 | 0xC2) && i + 7 <= slice.len() {
+                let h = u16::from_be_bytes([slice[i + 3], slice[i + 4]]) as f64;
+                let w = u16::from_be_bytes([slice[i + 5], slice[i + 6]]) as f64;
+                if w > 0.0 && h > 0.0 {
+                    return Some((w * 2.54 / 96.0, h * 2.54 / 96.0));
+                }
+            }
+            i += seg_len;
         }
     }
 

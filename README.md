@@ -14,17 +14,17 @@
 ### 1. Установка одной командой (сборка образа + добавление `gostdoc` в `PATH`)
 
 ```bash
-bash gostdoc-rs/install.sh
+bash install.sh
 ```
 
 Скрипт соберёт Docker-образ `gostdoc:latest` (Rust + тесты + XeLaTeX) и установит команду `gostdoc` глобально в `/usr/local/bin/gostdoc`.
 
 Полезные флаги:
-- `bash gostdoc-rs/install.sh --user` — установить в `~/.local/bin/gostdoc`
-- `bash gostdoc-rs/install.sh --local` — собрать нативный бинарник через локальный `cargo` (без Docker)
-- `bash gostdoc-rs/install.sh --uninstall` — удалить `gostdoc` из `PATH`
+- `bash install.sh --user` — установить в `~/.local/bin/gostdoc`
+- `bash install.sh --local` — собрать нативный бинарник через локальный `cargo` (без Docker)
+- `bash install.sh --uninstall` — удалить `gostdoc` из `PATH`
 
-> **Шрифт Times New Roman (опционально):** по умолчанию в образе используется метрически идентичный **Liberation Serif** (+ **Liberation Mono** для кода). Если нужен оригинальный **Times New Roman / Courier New**, скопируйте файлы `times*.ttf` и `cour*.ttf` в папку `gostdoc-rs/fonts/` перед запуском `install.sh` — `gostdoc` подхватит их автоматически.
+> **Шрифт Times New Roman (опционально):** по умолчанию в образе используется метрически идентичный **Liberation Serif** (+ **Liberation Mono** для кода). Если нужен оригинальный **Times New Roman / Courier New**, скопируйте файлы `times*.ttf` и `cour*.ttf` в папку `fonts/` перед запуском `install.sh` — `gostdoc` подхватит их автоматически.
 
 ### 2. Использование (полная обратная совместимость)
 
@@ -50,7 +50,6 @@ gostdoc run calc.py
 Если на машине уже установлены `cargo` и `xelatex`:
 
 ```bash
-cd gostdoc-rs
 cargo test
 cargo build --release
 GOSTDOC_LOCAL=1 ./gostdoc path/to/report.md

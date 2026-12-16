@@ -17,11 +17,14 @@ static BIB_REF_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"\[(@[^\]]+)\]").unwra
 static BIB_KEY_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"@([A-Za-z0-9_:-]+)").unwrap());
 static FN_REF_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"\[\^([A-Za-z0-9_-]+)\]").unwrap());
 static FN_DEF_PREFIX_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"^\[\^[A-Za-z0-9_-]+\]:").unwrap());
-static CODE_INLINE_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"`[^`\n]+`").unwrap());
+static CODE_INLINE_RX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"``[^\n]+?``|`[^`\n]+`").unwrap());
 static MATH_INLINE_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"\$[^$\n]+\$").unwrap());
 static DIV_OPEN_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"^:::[A-Za-z0-9_-]+").unwrap());
 static SINGLE_EQ_RX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^\$\$.+?\$\$\s*(?:\{#eq:[^}]+\})?\s*$").unwrap());
+    Lazy::new(|| Regex::new(r"^\$\$(.+?)\$\$\s*(?:\{#eq:[^}]+\})?\s*$").unwrap());
+static MULTI_EQ_END_RX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^.*?\$\$\s*(?:\{#eq:[A-Za-z0-9_:-]+\})?\s*$").unwrap());
 
 /// Structural / build-integrity linter ONLY.
 /// Intentionally does NOT police prose content, pronouns ("я"/"мы"), abbreviations,
@@ -65,7 +68,15 @@ pub fn lint_markdown_str(raw: &str, base_dir: &Path) -> Vec<String> {
     let mut counters = Counters::default();
     collect_refs(&mut blocks, &mut registry, &mut counters, None);
 
-    // 5. Verify image paths, ГОСТ appendix letters, and cross-reference targets
+    // 5. Report duplicate explicit anchor IDs
+    let mut reported_dups = HashSet::new();
+    for dup in &registry.duplicates {
+        if reported_dups.insert(dup.clone()) {
+            errors.push(format!("[DUP] Дублирующийся якорь '{dup}'."));
+        }
+    }
+
+    // 6. Verify image paths, ГОСТ appendix letters, and cross-reference targets
     let mut reported_missing = HashSet::new();
     check_blocks(&blocks, &registry, base_dir, &mut errors, &mut reported_missing);
 
@@ -73,7 +84,8 @@ pub fn lint_markdown_str(raw: &str, base_dir: &Path) -> Vec<String> {
 }
 
 fn check_delimiters(body: &str, fm_offset: usize, errors: &mut Vec<String>) {
-    let mut code_fence: Option<(&str, usize)> = None;
+    let mut code_fence: Option<(char, usize, usize)> = None;
+    let mut div_code_start: Option<usize> = None;
     let mut in_math_blk: Option<usize> = None;
     let mut div_stack: Vec<(String, usize)> = Vec::new();
 
@@ -81,39 +93,48 @@ fn check_delimiters(body: &str, fm_offset: usize, errors: &mut Vec<String>) {
         let line_no = fm_offset + idx0 + 1;
         let st = line.trim();
 
-        if let Some((fence, _)) = code_fence {
-            if (fence == "```" || fence == "~~~") && st.starts_with(fence) {
+        if let Some((fch, flen, _)) = code_fence {
+            let run = st.chars().take_while(|&c| c == fch).count();
+            if run >= flen && st[run..].trim().is_empty() {
                 code_fence = None;
-            } else if fence == ":::code" && st == ":::" {
-                code_fence = None;
+            }
+            continue;
+        }
+        if div_code_start.is_some() {
+            if st == ":::" {
+                div_code_start = None;
             }
             continue;
         }
 
         if st.starts_with("```") {
-            code_fence = Some(("```", line_no));
+            let flen = st.chars().take_while(|&c| c == '`').count();
+            code_fence = Some(('`', flen, line_no));
             continue;
         }
         if st.starts_with("~~~") {
-            code_fence = Some(("~~~", line_no));
+            let flen = st.chars().take_while(|&c| c == '~').count();
+            code_fence = Some(('~', flen, line_no));
             continue;
         }
         if st.starts_with(":::code") {
-            code_fence = Some((":::code", line_no));
+            div_code_start = Some(line_no);
             continue;
         }
 
-        if st.starts_with("$$") {
-            if !SINGLE_EQ_RX.is_match(st) {
-                if in_math_blk.is_some() {
-                    in_math_blk = None;
-                } else {
-                    in_math_blk = Some(line_no);
-                }
+        if in_math_blk.is_some() {
+            if st.starts_with("$$") || MULTI_EQ_END_RX.is_match(st) {
+                in_math_blk = None;
             }
             continue;
         }
-        if in_math_blk.is_some() {
+        if st.starts_with("$$") {
+            let is_single = SINGLE_EQ_RX
+                .captures(st)
+                .is_some_and(|c| !c[1].contains("$$"));
+            if !is_single {
+                in_math_blk = Some(line_no);
+            }
             continue;
         }
 
@@ -127,8 +148,12 @@ fn check_delimiters(body: &str, fm_offset: usize, errors: &mut Vec<String>) {
         }
     }
 
-    if let Some((fence, start_ln)) = code_fence {
-        errors.push(format!("[Line {start_ln}] Незакрытый блок кода '{fence}'."));
+    if let Some((fch, flen, start_ln)) = code_fence {
+        let delim: String = std::iter::repeat(fch).take(flen).collect();
+        errors.push(format!("[Line {start_ln}] Незакрытый блок кода '{delim}'."));
+    }
+    if let Some(start_ln) = div_code_start {
+        errors.push(format!("[Line {start_ln}] Незакрытый блок кода ':::code'."));
     }
     if let Some(start_ln) = in_math_blk {
         errors.push(format!("[Line {start_ln}] Незакрытый блок формулы '$$'."));
@@ -195,6 +220,8 @@ fn check_blocks(
 ) {
     for blk in blocks {
         match blk {
+            Block::Heading { title, .. } => check_inline_refs(title, refs, errors, reported),
+            Block::FootnoteDef { text, .. } => check_inline_refs(text, refs, errors, reported),
             Block::Para { text, .. } => check_inline_refs(text, refs, errors, reported),
             Block::Where { lines } => {
                 for ln in lines {

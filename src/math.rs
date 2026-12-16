@@ -78,34 +78,54 @@ fn map_unicode_math_char(ch: char) -> Option<&'static str> {
         '∏' => r"\prod ",
         '∫' => r"\int ",
         '√' => r"\sqrt ",
-        // Common Unicode superscripts pasted in Obsidian notes
-        '⁰' => "^{0}",
-        '¹' => "^{1}",
-        '²' => "^{2}",
-        '³' => "^{3}",
-        '⁴' => "^{4}",
-        '⁵' => "^{5}",
-        '⁶' => "^{6}",
-        '⁷' => "^{7}",
-        '⁸' => "^{8}",
-        '⁹' => "^{9}",
-        'ᵉ' => "^{e}",
-        'ᵈ' => "^{d}",
-        'ⁿ' => "^{n}",
-        'ᵐ' => "^{m}",
-        'ᵏ' => "^{k}",
-        'ⁱ' => "^{i}",
-        // Common Unicode subscripts
-        '₀' => "_{0}",
-        '₁' => "_{1}",
-        '₂' => "_{2}",
-        '₃' => "_{3}",
-        '₄' => "_{4}",
-        '₅' => "_{5}",
-        '₆' => "_{6}",
-        '₇' => "_{7}",
-        '₈' => "_{8}",
-        '₉' => "_{9}",
+        _ => return None,
+    })
+}
+
+fn unicode_superscript_char(ch: char) -> Option<char> {
+    Some(match ch {
+        '⁰' => '0',
+        '¹' => '1',
+        '²' => '2',
+        '³' => '3',
+        '⁴' => '4',
+        '⁵' => '5',
+        '⁶' => '6',
+        '⁷' => '7',
+        '⁸' => '8',
+        '⁹' => '9',
+        '⁺' => '+',
+        '⁻' => '-',
+        '⁼' => '=',
+        '⁽' => '(',
+        '⁾' => ')',
+        'ᵉ' => 'e',
+        'ᵈ' => 'd',
+        'ⁿ' => 'n',
+        'ᵐ' => 'm',
+        'ᵏ' => 'k',
+        'ⁱ' => 'i',
+        _ => return None,
+    })
+}
+
+fn unicode_subscript_char(ch: char) -> Option<char> {
+    Some(match ch {
+        '₀' => '0',
+        '₁' => '1',
+        '₂' => '2',
+        '₃' => '3',
+        '₄' => '4',
+        '₅' => '5',
+        '₆' => '6',
+        '₇' => '7',
+        '₈' => '8',
+        '₉' => '9',
+        '₊' => '+',
+        '₋' => '-',
+        '₌' => '=',
+        '₍' => '(',
+        '₎' => ')',
         _ => return None,
     })
 }
@@ -114,21 +134,115 @@ fn is_cyrillic(ch: char) -> bool {
     matches!(ch, 'А'..='Я' | 'а'..='я' | 'Ё' | 'ё')
 }
 
-/// Checks if the expression contains a bare integer of >= LONG_NUM_MIN digits
-/// (such as 1024-bit RSA keys) outside nested braces/commands.
-pub fn contains_long_number(expr: &str) -> bool {
-    let mut run = 0usize;
-    for ch in expr.chars() {
-        if ch.is_ascii_digit() {
-            run += 1;
-            if run >= LONG_NUM_MIN {
-                return true;
+/// Splits a LaTeX expression into segments `(is_long_num, text)` only when a bare integer
+/// of >= LONG_NUM_MIN digits appears at top level (outside `{...}`, `\left...\right`,
+/// `\begin...\end`, scripts `^`/`_`, and decimal numbers).
+fn split_breakable_long_numbers(expr: &str) -> Option<Vec<(bool, String)>> {
+    let trimmed = expr.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    let n = chars.len();
+    let mut segs: Vec<(bool, String)> = Vec::new();
+    let mut cur_math = String::new();
+    let mut brace_depth = 0usize;
+    let mut lr_depth = 0usize;
+    let mut env_depth = 0usize;
+    let mut has_long = false;
+    let mut i = 0;
+
+    while i < n {
+        let ch = chars[i];
+        if ch == '\\' {
+            if i + 1 < n && chars[i + 1].is_ascii_alphabetic() {
+                let start = i;
+                i += 1;
+                while i < n && chars[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                let cmd: String = chars[start..i].iter().collect();
+                match cmd.as_str() {
+                    r"\left" => lr_depth += 1,
+                    r"\right" => lr_depth = lr_depth.saturating_sub(1),
+                    r"\begin" => env_depth += 1,
+                    r"\end" => env_depth = env_depth.saturating_sub(1),
+                    _ => {}
+                }
+                cur_math.push_str(&cmd);
+                continue;
+            } else if i + 1 < n {
+                cur_math.push(ch);
+                cur_math.push(chars[i + 1]);
+                i += 2;
+                continue;
             }
-        } else {
-            run = 0;
         }
+        if ch == '{' {
+            brace_depth += 1;
+            cur_math.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            cur_math.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch.is_ascii_digit() && brace_depth == 0 && lr_depth == 0 && env_depth == 0 {
+            let start = i;
+            while i < n && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            let run: String = chars[start..i].iter().collect();
+            let prev_is_script = {
+                let mut k = start;
+                while k > 0 && chars[k - 1].is_whitespace() {
+                    k -= 1;
+                }
+                k > 0 && (chars[k - 1] == '^' || chars[k - 1] == '_')
+            };
+            let prev_is_decimal = (start > 0 && (chars[start - 1] == '.' || chars[start - 1] == ','))
+                || (start >= 3
+                    && chars[start - 3] == '{'
+                    && chars[start - 2] == ','
+                    && chars[start - 1] == '}');
+            let next_is_decimal = (i + 1 < n
+                && (chars[i] == '.' || chars[i] == ',')
+                && chars[i + 1].is_ascii_digit())
+                || (i + 3 < n
+                    && chars[i] == '{'
+                    && chars[i + 1] == ','
+                    && chars[i + 2] == '}'
+                    && chars[i + 3].is_ascii_digit());
+            if run.len() >= LONG_NUM_MIN && !prev_is_script && !prev_is_decimal && !next_is_decimal
+            {
+                if !cur_math.trim().is_empty() {
+                    segs.push((false, cur_math.clone()));
+                }
+                cur_math.clear();
+                segs.push((true, run));
+                has_long = true;
+                continue;
+            }
+            cur_math.push_str(&run);
+            continue;
+        }
+        cur_math.push(ch);
+        i += 1;
     }
-    false
+
+    if !has_long {
+        return None;
+    }
+    if !cur_math.trim().is_empty() {
+        segs.push((false, cur_math));
+    }
+    Some(segs)
+}
+
+/// Checks if the expression contains a top-level breakable bare integer of >= LONG_NUM_MIN digits
+/// (such as 1024-bit RSA keys) outside nested braces, `\left...\right`, `\begin...\end`, scripts, and decimals.
+pub fn contains_long_number(expr: &str) -> bool {
+    !has_top_level_linebreak(expr) && split_breakable_long_numbers(expr).is_some()
 }
 
 /// Lightly normalizes Obsidian LaTeX math for native XeLaTeX compilation (zero translation!):
@@ -159,7 +273,14 @@ pub fn prepare_latex_math(expr: &str) -> String {
 
                 if matches!(
                     cmd.as_str(),
-                    r"\text" | r"\mbox" | r"\textrm" | r"\textbf" | r"\textit" | r"\operatorname"
+                    r"\text"
+                        | r"\mbox"
+                        | r"\textrm"
+                        | r"\textbf"
+                        | r"\textit"
+                        | r"\texttt"
+                        | r"\textsf"
+                        | r"\operatorname"
                 ) {
                     // Copy optional whitespace + balanced {...} verbatim (with decimal dot untouched)
                     while i < n && chars[i].is_whitespace() {
@@ -198,20 +319,64 @@ pub fn prepare_latex_math(expr: &str) -> String {
             }
         }
 
-        // Bare Cyrillic words in math mode -> \text{...}
+        // Bare Cyrillic words in math mode -> \text{...} (wrapped in {...} if right after _ or ^)
         if is_cyrillic(ch) {
             let start = i;
-            while i < n && (is_cyrillic(chars[i]) || chars[i] == '.' && i + 1 < n && is_cyrillic(chars[i + 1])) {
+            while i < n
+                && (is_cyrillic(chars[i])
+                    || (chars[i] == '.' && i + 1 < n && is_cyrillic(chars[i + 1])))
+            {
                 i += 1;
             }
             let word: String = chars[start..i].iter().collect();
-            out.push_str(r"\text{");
-            out.push_str(&word);
+            let needs_braces = out
+                .trim_end()
+                .chars()
+                .last()
+                .is_some_and(|c| c == '_' || c == '^');
+            if needs_braces {
+                out.push_str(r"{\text{");
+                out.push_str(&word);
+                out.push_str("}}");
+            } else {
+                out.push_str(r"\text{");
+                out.push_str(&word);
+                out.push('}');
+            }
+            continue;
+        }
+
+        // Consecutive Unicode superscripts (e.g. 10⁻³, x²³, Mᵉ) grouped into a single ^{...}
+        if unicode_superscript_char(ch).is_some() {
+            out.push_str("^{");
+            while i < n {
+                if let Some(mapped) = unicode_superscript_char(chars[i]) {
+                    out.push(mapped);
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
             out.push('}');
             continue;
         }
 
-        // Raw Unicode math symbols / Greek / superscripts
+        // Consecutive Unicode subscripts (e.g. a₁₂, x₋₁) grouped into a single _{...}
+        if unicode_subscript_char(ch).is_some() {
+            out.push_str("_{");
+            while i < n {
+                if let Some(mapped) = unicode_subscript_char(chars[i]) {
+                    out.push(mapped);
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            out.push('}');
+            continue;
+        }
+
+        // Raw Unicode math symbols / Greek
         if let Some(mapped) = map_unicode_math_char(ch) {
             out.push_str(mapped);
             i += 1;
@@ -249,68 +414,9 @@ pub fn prepare_latex_math(expr: &str) -> String {
 /// by exiting math mode for `\seqsplit{...}` so XeLaTeX breaks digits cleanly across lines.
 pub fn render_breakable_math(expr: &str) -> String {
     let trimmed = expr.trim();
-    if !contains_long_number(trimmed) {
+    let Some(segs) = split_breakable_long_numbers(trimmed) else {
         return format!("${}$", prepare_latex_math(trimmed));
-    }
-
-    let chars: Vec<char> = trimmed.chars().collect();
-    let n = chars.len();
-    let mut segs: Vec<(bool, String)> = Vec::new(); // (is_long_num, content)
-    let mut cur_math = String::new();
-    let mut brace_depth = 0usize;
-    let mut i = 0;
-
-    while i < n {
-        let ch = chars[i];
-        if ch == '\\' && i + 1 < n {
-            cur_math.push(ch);
-            cur_math.push(chars[i + 1]);
-            i += 2;
-            continue;
-        }
-        if ch == '{' {
-            brace_depth += 1;
-            cur_math.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == '}' {
-            brace_depth = brace_depth.saturating_sub(1);
-            cur_math.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch.is_ascii_digit() && brace_depth == 0 {
-            let start = i;
-            while i < n && chars[i].is_ascii_digit() {
-                i += 1;
-            }
-            let run: String = chars[start..i].iter().collect();
-            let prev_is_script = {
-                let mut k = start;
-                while k > 0 && chars[k - 1].is_whitespace() {
-                    k -= 1;
-                }
-                k > 0 && (chars[k - 1] == '^' || chars[k - 1] == '_')
-            };
-            let is_decimal = i + 1 < n && chars[i] == '.' && chars[i + 1].is_ascii_digit();
-            if run.len() >= LONG_NUM_MIN && !prev_is_script && !is_decimal {
-                if !cur_math.trim().is_empty() {
-                    segs.push((false, cur_math.clone()));
-                }
-                cur_math.clear();
-                segs.push((true, run));
-                continue;
-            }
-            cur_math.push_str(&run);
-            continue;
-        }
-        cur_math.push(ch);
-        i += 1;
-    }
-    if !cur_math.trim().is_empty() {
-        segs.push((false, cur_math));
-    }
+    };
 
     let mut out = String::new();
     for (idx, (is_num, val)) in segs.iter().enumerate() {

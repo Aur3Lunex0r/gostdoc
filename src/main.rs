@@ -1,8 +1,9 @@
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gostdoc::generate_latex_from_file;
 use gostdoc::lint::lint_markdown_file;
@@ -26,6 +27,30 @@ struct Cli {
     build_opts: BuildOpts,
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum LatexEngine {
+    #[default]
+    Xelatex,
+    Lualatex,
+}
+
+impl LatexEngine {
+    fn bin_name(self) -> &'static str {
+        match self {
+            LatexEngine::Xelatex => "xelatex",
+            LatexEngine::Lualatex => "lualatex",
+        }
+    }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[derive(Args, Clone, Default)]
 struct BuildOpts {
     /// Путь к выходному .pdf (или .tex для подкоманды `tex`)
@@ -40,9 +65,9 @@ struct BuildOpts {
     #[arg(long, alias = "keep-typ")]
     keep_tex: bool,
 
-    /// Движок LaTeX (по умолчанию xelatex; поддерживается также lualatex)
-    #[arg(long, default_value = "xelatex")]
-    engine: String,
+    /// Движок LaTeX (поддерживаются только xelatex и lualatex)
+    #[arg(long, value_enum, default_value_t = LatexEngine::Xelatex)]
+    engine: LatexEngine,
 
     /// Количество проходов LaTeX (по умолчанию 2 — для оглавления и ссылок)
     #[arg(long, default_value_t = 2)]
@@ -134,22 +159,26 @@ fn compile_pdf(input: &Path, opts: &BuildOpts) -> i32 {
 
     // Build inside an isolated temporary directory so .aux/.log/.toc/.out never pollute the workspace
     let pid = process::id();
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let stem = out_pdf
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("report");
-    let work_dir = env::temp_dir().join(format!("gostdoc-build-{pid}-{stem}"));
+    let work_dir = env::temp_dir().join(format!("gostdoc-build-{pid}-{ts}-{stem}"));
     if let Err(e) = fs::create_dir_all(&work_dir) {
         eprintln!("ERROR: Не удалось создать временный каталог: {e}");
         return 1;
     }
+    let _guard = TempDirGuard(work_dir.clone());
 
     let tmp_tex = work_dir.join("document.tex");
     let tmp_pdf = work_dir.join("document.pdf");
 
     if let Err(e) = fs::write(&tmp_tex, &tex_code) {
         eprintln!("ERROR: Не удалось записать '{}': {e}", tmp_tex.display());
-        let _ = fs::remove_dir_all(&work_dir);
         return 1;
     }
 
@@ -160,10 +189,12 @@ fn compile_pdf(input: &Path, opts: &BuildOpts) -> i32 {
         }
     }
 
+    let engine_bin = opts.engine.bin_name();
     let passes = opts.passes.max(1);
 
     for pass in 1..=passes {
-        let output = Command::new(&opts.engine)
+        let output = Command::new(engine_bin)
+            .arg("-no-shell-escape")
             .arg("-interaction=nonstopmode")
             .arg("-halt-on-error")
             .arg("-output-directory")
@@ -176,10 +207,7 @@ fn compile_pdf(input: &Path, opts: &BuildOpts) -> i32 {
                 if !out.status.success() {
                     let last_stdout = String::from_utf8_lossy(&out.stdout);
                     let last_stderr = String::from_utf8_lossy(&out.stderr);
-                    eprintln!(
-                        "ERROR: {} failed on pass {pass}/{passes}:",
-                        opts.engine
-                    );
+                    eprintln!("ERROR: {engine_bin} failed on pass {pass}/{passes}:");
                     // Print the last 40 lines of LaTeX log for clear diagnostics
                     let log_lines: Vec<&str> = last_stdout.lines().collect();
                     let start = log_lines.len().saturating_sub(40);
@@ -194,24 +222,20 @@ fn compile_pdf(input: &Path, opts: &BuildOpts) -> i32 {
                         let _ = fs::write(&debug_tex, &tex_code);
                         eprintln!("Сохранён отладочный файл: {}", debug_tex.display());
                     }
-                    let _ = fs::remove_dir_all(&work_dir);
                     return out.status.code().unwrap_or(1);
                 }
             }
             Err(e) => {
                 eprintln!(
-                    "ERROR: Не удалось запустить '{}': {e}. Убедитесь, что XeLaTeX установлен или используйте Docker-образ gostdoc.",
-                    opts.engine
+                    "ERROR: Не удалось запустить '{engine_bin}': {e}. Убедитесь, что XeLaTeX установлен или используйте Docker-образ gostdoc."
                 );
-                let _ = fs::remove_dir_all(&work_dir);
                 return 127;
             }
         }
     }
 
     if !tmp_pdf.is_file() {
-        eprintln!("ERROR: {} завершился без создания PDF.", opts.engine);
-        let _ = fs::remove_dir_all(&work_dir);
+        eprintln!("ERROR: {engine_bin} завершился без создания PDF.");
         return 1;
     }
 
@@ -220,11 +244,9 @@ fn compile_pdf(input: &Path, opts: &BuildOpts) -> i32 {
             "ERROR: Не удалось скопировать PDF в '{}': {e}",
             out_pdf.display()
         );
-        let _ = fs::remove_dir_all(&work_dir);
         return 1;
     }
 
-    let _ = fs::remove_dir_all(&work_dir);
     println!("PDF OK: {}", out_pdf.display());
     0
 }
@@ -245,9 +267,23 @@ fn emit_tex(input: &Path, output: Option<&Path>) -> i32 {
         }
     };
     let out_tex = match output {
-        Some(p) => p.to_path_buf(),
+        Some(p) => {
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                env::current_dir().unwrap_or_default().join(p)
+            }
+        }
         None => md_path.with_extension("tex"),
     };
+    if let Some(parent) = out_tex.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                eprintln!("ERROR: Не удалось создать каталог '{}': {e}", parent.display());
+                return 1;
+            }
+        }
+    }
     if let Err(e) = fs::write(&out_tex, tex_code) {
         eprintln!("ERROR: Не удалось записать '{}': {e}", out_tex.display());
         return 1;
@@ -352,6 +388,15 @@ mod cli_tests {
             }
             _ => panic!("expected Run subcommand"),
         }
+
+        let c6 = Cli::try_parse_from(["gostdoc", "report.md", "--engine", "lualatex"])
+            .expect("allowed engine lualatex should parse");
+        assert_eq!(c6.build_opts.engine, LatexEngine::Lualatex);
+
+        assert!(
+            Cli::try_parse_from(["gostdoc", "report.md", "--engine", "/bin/sh"]).is_err(),
+            "arbitrary executable must be rejected by --engine allowlist"
+        );
     }
 }
 

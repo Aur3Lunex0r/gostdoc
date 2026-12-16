@@ -41,9 +41,9 @@ pub fn escape_latex_text(s: &str) -> String {
     out
 }
 
-/// Escapes text and inserts `\allowbreak{}` inside ultra-long unbroken tokens (>= 40 chars)
-/// or >= 16-digit numbers so they never overflow margins in justified prose or tables.
-fn escape_latex_breakable(s: &str) -> String {
+/// Escapes plain text (without internal `\x00...\x00` placeholders) and inserts `\allowbreak{}`
+/// inside ultra-long unbroken tokens (>= 40 chars) or >= 16-digit numbers.
+fn escape_latex_breakable_plain(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 16);
     let mut token = String::new();
 
@@ -83,10 +83,51 @@ fn escape_latex_breakable(s: &str) -> String {
     out
 }
 
-/// Escapes a URL for `\href{URL}{...}` (escapes `#`, `%`, `{`, `}`).
+/// Escapes text and inserts `\allowbreak{}` inside ultra-long unbroken tokens (>= 40 chars)
+/// or >= 16-digit numbers, while preserving internal `\x00...\x00` link placeholders verbatim.
+fn escape_latex_breakable(s: &str) -> String {
+    if !s.contains('\x00') {
+        return escape_latex_breakable_plain(s);
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut rem = s;
+    while let Some(start) = rem.find('\x00') {
+        out.push_str(&escape_latex_breakable_plain(&rem[..start]));
+        let after_start = &rem[start + 1..];
+        if let Some(end_rel) = after_start.find('\x00') {
+            out.push_str(&rem[start..start + 1 + end_rel + 1]);
+            rem = &after_start[end_rel + 1..];
+        } else {
+            rem = after_start;
+        }
+    }
+    out.push_str(&escape_latex_breakable_plain(rem));
+    out
+}
+
+/// Validates that a URL uses an allowed scheme (`http`, `https`, `mailto`, `ftp`) or is relative.
+fn is_safe_href_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(colon) = trimmed.find(':') {
+        let before = &trimmed[..colon];
+        if !before.contains('/') && !before.contains('?') && !before.contains('#') {
+            let scheme = before.to_ascii_lowercase();
+            return matches!(scheme.as_str(), "http" | "https" | "mailto" | "ftp");
+        }
+    }
+    true
+}
+
+/// Escapes a URL for `\href{URL}{...}` (escapes `#`, `%`, `{`, `}` and strips control characters).
 fn escape_href_url(url: &str) -> String {
     let mut out = String::with_capacity(url.len() + 8);
     for ch in url.chars() {
+        if ch.is_control() {
+            continue;
+        }
         match ch {
             '#' => out.push_str(r"\#"),
             '%' => out.push_str(r"\%"),
@@ -158,14 +199,14 @@ static DIGITS_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"\d+").unwrap());
 
 static INLINE_TOK_RX: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"(`[^`\n]+`)|(\$[^$\n]+\$)|(\[[^\]]+\]\((?:[^()\s]|\([^()\s]*\))+\))|(\[\^[A-Za-z0-9_-]+\])|(\*\*[^*\n]+\*\*)|(\*[^*\n]+\*)",
+        r"(``[^\n]+?``)|(`[^`\n]+`)|(\$[^$\n]+\$)|(\[[^\]]+\]\((?:[^()\s]|\([^()\s]*\))+\))|(\[\^[A-Za-z0-9_-]+\])|(\*\*[^*\n]+\*\*)|(\*[^*\n]+\*)",
     )
     .unwrap()
 });
 static MD_LINK_FULL_RX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)$").unwrap());
 static HEADING_UPPER_TOK_RX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(`[^`\n]+`|\$[^$\n]+\$)").unwrap());
+    Lazy::new(|| Regex::new(r"(``[^\n]+?``|`[^`\n]+`|\$[^$\n]+\$)").unwrap());
 
 fn polish_and_link_plain(
     plain: &str,
@@ -516,9 +557,16 @@ pub fn render_inline(
             ));
         }
         let tok = m.as_str();
-        if tok.starts_with('`') && tok.ends_with('`') && tok.len() >= 2 {
+        if tok.starts_with("``") && tok.ends_with("``") && tok.len() >= 4 {
+            let inner = escape_latex_breakable(tok[2..tok.len() - 2].trim());
+            parts.push_str(&format!(
+                r"{{\ttfamily\fontsize{{12pt}}{{14pt}}\selectfont {inner}}}"
+            ));
+        } else if tok.starts_with('`') && tok.ends_with('`') && tok.len() >= 2 {
             let inner = escape_latex_breakable(&tok[1..tok.len() - 1]);
-            parts.push_str(&format!(r"{{\ttfamily\fontsize{{12pt}}{{14pt}}\selectfont {inner}}}"));
+            parts.push_str(&format!(
+                r"{{\ttfamily\fontsize{{12pt}}{{14pt}}\selectfont {inner}}}"
+            ));
         } else if tok.starts_with('$') && tok.ends_with('$') && tok.len() >= 2 {
             parts.push_str(&render_breakable_math(&tok[1..tok.len() - 1]));
         } else if tok.starts_with("[^") && tok.ends_with(']') {
@@ -532,8 +580,13 @@ pub fn render_inline(
         } else if tok.starts_with('[') {
             if let Some(caps) = MD_LINK_FULL_RX.captures(tok) {
                 let lbl = render_inline(&caps[1], None, do_polish, false, false, bind_preps);
-                let url = escape_href_url(&caps[2]);
-                parts.push_str(&format!(r"\href{{{url}}}{{{lbl}}}"));
+                let raw_url = &caps[2];
+                if is_safe_href_url(raw_url) {
+                    let url = escape_href_url(raw_url);
+                    parts.push_str(&format!(r"\href{{{url}}}{{{lbl}}}"));
+                } else {
+                    parts.push_str(&lbl);
+                }
             } else {
                 parts.push_str(&escape_latex_text(tok));
             }
@@ -668,7 +721,17 @@ fn compute_table_col_weights(hdr_cells: &[String], parsed_rows: &[Vec<String>]) 
     }
 
     let sum: f64 = raw_weights.iter().sum::<f64>().max(1.0);
-    raw_weights.into_iter().map(|w| w / sum).collect()
+    let min_w = (0.06_f64).min(0.8 / (ncols as f64));
+    let mut weights: Vec<f64> = raw_weights
+        .into_iter()
+        .map(|w| (w / sum).max(min_w))
+        .collect();
+    // Re-normalize to 0.9990 so 4-decimal rounding never exceeds 1.0000\linewidth
+    let w_sum: f64 = weights.iter().sum::<f64>().max(1e-9);
+    for w in &mut weights {
+        *w = (*w / w_sum) * 0.999;
+    }
+    weights
 }
 
 static NUMBERED_H1_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"^\d+(?:\.\d+)*\s+").unwrap());
@@ -794,19 +857,46 @@ fn render_blocks(
             }
 
             Block::Code { text, .. } => {
-                // Choose a safe Verbatim end delimiter if text itself contains \end{Verbatim}
-                out.push_str(
-                    "\\vspace{0.45\\baselineskip}\n\
-                     \\begin{Verbatim}[fontsize=\\fontsize{12pt}{18pt}\\selectfont,breaklines=true,breakanywhere=true,breaksymbolleft={},breaksymbolright={}]\n",
-                );
-                out.push_str(text);
-                if !text.ends_with('\n') {
-                    out.push('\n');
+                let verb_opts = "fontsize=\\fontsize{12pt}{18pt}\\selectfont,breaklines=true,breakanywhere=true,breaksymbolleft={},breaksymbolright={}";
+                if !text.contains(r"\end{Verbatim}") {
+                    out.push_str(&format!(
+                        "\\vspace{{0.45\\baselineskip}}\n\
+                         \\begin{{Verbatim}}[{verb_opts}]\n"
+                    ));
+                    out.push_str(text);
+                    if !text.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push_str(
+                        "\\end{Verbatim}\n\
+                         \\vspace{0.45\\baselineskip}\n\n",
+                    );
+                } else {
+                    // Choose a collision-free Verbatim environment name via fvextra/fancyvrb
+                    let mut env_idx = 1usize;
+                    let env_name = loop {
+                        let cand = format!("GostVerb{env_idx}");
+                        if !text.contains(&format!(r"\end{{{cand}}}")) {
+                            break cand;
+                        }
+                        env_idx += 1;
+                    };
+                    out.push_str(&format!(
+                        "\\vspace{{0.45\\baselineskip}}\n\
+                         \\begingroup\n\
+                         \\DefineVerbatimEnvironment{{{env_name}}}{{Verbatim}}{{{verb_opts}}}\n\
+                         \\begin{{{env_name}}}\n"
+                    ));
+                    out.push_str(text);
+                    if !text.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push_str(&format!(
+                        "\\end{{{env_name}}}\n\
+                         \\endgroup\n\
+                         \\vspace{{0.45\\baselineskip}}\n\n"
+                    ));
                 }
-                out.push_str(
-                    "\\end{Verbatim}\n\
-                     \\vspace{0.45\\baselineskip}\n\n",
-                );
                 prev_was_bib_heading = false;
             }
 
@@ -911,6 +1001,14 @@ fn render_blocks(
                 }).unwrap_or_default();
 
                 let path_str = img_path.to_string_lossy().replace('\\', "/");
+                if path_str
+                    .chars()
+                    .any(|c| matches!(c, '{' | '}' | '%' | '#') || c.is_control())
+                {
+                    return Err(crate::GostError::LatexExec(format!(
+                        "Путь к изображению содержит недопустимые спецсимволы TeX: '{path_str}'"
+                    )));
+                }
                 let lbl_anchor = label
                     .as_ref()
                     .map(|l| format!("\\phantomsection\\hypertarget{{{l}}}{{}}"))
@@ -1039,13 +1137,18 @@ fn render_blocks(
                      \\endhead\n"
                 ));
 
-                for row in &parsed_rows {
+                let keep_short_together = parsed_rows.len() <= 3;
+                for (r_idx, row) in parsed_rows.iter().enumerate() {
                     let cells_tex: Vec<String> = row
                         .iter()
                         .map(|c| render_inline(c, Some(refs), true, true, true, false))
                         .collect();
                     out.push_str(&cells_tex.join(" & "));
-                    out.push_str(" \\\\\n\\hline\n");
+                    if keep_short_together && r_idx + 1 < parsed_rows.len() {
+                        out.push_str(" \\\\*\n\\hline\n");
+                    } else {
+                        out.push_str(" \\\\\n\\hline\n");
+                    }
                 }
 
                 out.push_str("\\end{longtable}\n\\endgroup\n\n");

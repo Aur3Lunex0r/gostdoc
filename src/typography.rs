@@ -82,7 +82,7 @@ pub fn replace_double_dashes(s: &str) -> String {
 }
 
 static INLINE_PROT_MD_RX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"<!--.*?-->|`[^`\n]+`|\$[^$\n]+\$|https?://\S+").unwrap());
+    Lazy::new(|| Regex::new(r"<!--.*?-->|``[^\n]+?``|`[^`\n]+`|\$[^$\n]+\$|https?://\S+").unwrap());
 
 static TABLE_SEP_RX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^\s*\|?[\s:\-|]+\|[\s:\-|]*$").unwrap());
@@ -113,32 +113,41 @@ pub fn normalize_md_double_dashes(raw: &str) -> String {
         out.push_str(ln);
     }
 
-    let mut code_fence: Option<&str> = None;
+    let mut code_fence: Option<(char, usize)> = None;
+    let mut in_div_code = false;
     let mut in_math_blk = false;
 
     for ln in &lines[start_idx..] {
         let st = ln.trim();
-        if let Some(fence) = code_fence {
+        if let Some((fch, flen)) = code_fence {
             out.push_str(ln);
-            if (fence == "```" || fence == "~~~") && st.starts_with(fence) {
-                code_fence = None;
-            } else if fence == ":::code" && st == ":::" {
+            let run = st.chars().take_while(|&c| c == fch).count();
+            if run >= flen && st[run..].trim().is_empty() {
                 code_fence = None;
             }
             continue;
         }
+        if in_div_code {
+            out.push_str(ln);
+            if st == ":::" {
+                in_div_code = false;
+            }
+            continue;
+        }
         if st.starts_with("```") {
-            code_fence = Some("```");
+            let flen = st.chars().take_while(|&c| c == '`').count();
+            code_fence = Some(('`', flen));
             out.push_str(ln);
             continue;
         }
         if st.starts_with("~~~") {
-            code_fence = Some("~~~");
+            let flen = st.chars().take_while(|&c| c == '~').count();
+            code_fence = Some(('~', flen));
             out.push_str(ln);
             continue;
         }
         if st.starts_with(":::code") {
-            code_fence = Some(":::code");
+            in_div_code = true;
             out.push_str(ln);
             continue;
         }
@@ -190,8 +199,6 @@ static PROTECT_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
         Regex::new(r"\b[A-Za-zА-Яа-яЁё0-9_-]+\.[A-Za-z][A-Za-z0-9]{0,4}\b").unwrap(),
         // Multi-part semver 1.2.3
         Regex::new(r"\bv?\d+\.\d+\.\d+(?:\.\d+)*\b").unwrap(),
-        // Leading section numbering 1.2.3
-        Regex::new(r"^\s*\d+(?:\.\d+)+\.?").unwrap(),
         // References like п. 1.5, ф. 16.2–16.8, табл. 1.10
         Regex::new(r"(?i)(?:п\.|пп\.|рис\.|рисун(?:ок|к[а-яё]*)|табл\.|таблиц[а-яё]*|прил\.|ф\.|форм\.|раздел[а-яё]*|подраздел[а-яё]*)\s*\d+\.\d+(?:\.\d+)*(?:\s*[–\-—]\s*\d+\.\d+(?:\.\d+)*)*").unwrap(),
         // Parenthesized composite numbers (1.4), (А.1)
@@ -199,19 +206,54 @@ static PROTECT_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
     ]
 });
 
+static LEADING_SEC_NUM_RX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^(\s*\d+(?:\.\d+)+\.?)([ \t\u{00A0}]+)(.+)$").unwrap());
+
+static UNIT_PREFIX_RX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(&format!(r"^(?:{RU_UNITS_ALT})")).unwrap());
+
 static QUOTES_RX: Lazy<Regex> =
     Lazy::new(|| Regex::new("[\"\u{201C}\u{201E}]([^\"\u{201C}\u{201D}\u{201E}]+)[\"\u{201D}]").unwrap());
 
 static EQ_SPACE_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"([=≈])[ \t]+").unwrap());
 
 static UNIT_SPACE_RX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(&format!(r"(\d)[ \t]+({RU_UNITS_ALT})")).unwrap()
+    Regex::new(&format!(r"([\d\)])[ \t]+({RU_UNITS_ALT})")).unwrap()
 });
 
 static HANGING_PREP_WORDS: &[&str] = &[
     "в", "и", "к", "о", "с", "у", "а", "на", "по", "из", "от", "до", "за",
     "не", "ни", "но", "во", "со", "ко", "об", "для", "при", "под", "над", "без", "или",
 ];
+
+fn stash_leading_section_number(s: &str, prot: &mut Vec<String>) -> String {
+    let Some(caps) = LEADING_SEC_NUM_RX.captures(s) else {
+        return s.to_string();
+    };
+    let rest = &caps[3];
+    // Do not protect if followed by a measurement unit (e.g. "12.5 дБ", "3.3 В", "2.4 ГГц")
+    if let Some(um) = UNIT_PREFIX_RX.find(rest) {
+        let after_unit = &rest[um.end()..];
+        let next_is_word = after_unit
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric());
+        if !next_is_word {
+            return s.to_string();
+        }
+    }
+    let starts_title = rest
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_uppercase() || matches!(c, '«' | '"' | '\u{201C}' | '\u{201E}'));
+    if !starts_title {
+        return s.to_string();
+    }
+    let num_m = caps.get(1).unwrap();
+    let idx = prot.len();
+    prot.push(num_m.as_str().to_string());
+    format!("\x00PROT{idx}\x00{}", &s[num_m.end()..])
+}
 
 fn replace_decimal_dots(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
@@ -225,20 +267,21 @@ fn replace_decimal_dots(s: &str) -> String {
             && chars[i - 1].is_ascii_digit()
             && chars[i + 1].is_ascii_digit()
         {
-            // Ensure not part of a longer dotted chain like a.b.c
+            // Ensure not part of a longer dotted numeric chain like 1.2.3
+            // (but DO convert decimal numbers at the end of a sentence like "12.5.")
             let prev_is_dot = {
-                let mut j = i - 1;
-                while j > 0 && chars[j].is_ascii_digit() {
+                let mut j = i;
+                while j > 0 && chars[j - 1].is_ascii_digit() {
                     j -= 1;
                 }
-                chars[j] == '.' && !chars[j].is_ascii_digit()
+                j > 0 && chars[j - 1] == '.'
             };
             let next_is_dot = {
                 let mut j = i + 1;
                 while j < n && chars[j].is_ascii_digit() {
                     j += 1;
                 }
-                j < n && chars[j] == '.'
+                j + 1 < n && chars[j] == '.' && chars[j + 1].is_ascii_digit()
             };
             if !prev_is_dot && !next_is_dot {
                 out.push(',');
@@ -276,13 +319,25 @@ fn group_large_numbers_in_prose(s: &str) -> String {
     let mut i = 0;
     while i < n {
         if chars[i].is_ascii_digit() {
-            let prev_is_sep = i > 0 && (chars[i - 1] == ',' || chars[i - 1] == '.');
+            let prev_is_sep = i > 0
+                && (chars[i - 1] == ','
+                    || chars[i - 1] == '.'
+                    || chars[i - 1].is_alphabetic()
+                    || chars[i - 1] == '_');
+            let prev_is_code_hyphen =
+                i >= 2 && chars[i - 1] == '-' && chars[i - 2].is_alphabetic();
             let start = i;
             while i < n && chars[i].is_ascii_digit() {
                 i += 1;
             }
+            let next_is_ident = i < n && (chars[i].is_alphabetic() || chars[i] == '_');
             let run: String = chars[start..i].iter().collect();
-            if !prev_is_sep && run.len() >= 5 && run.len() < LONG_NUM_MIN {
+            if !prev_is_sep
+                && !prev_is_code_hyphen
+                && !next_is_ident
+                && run.len() >= 5
+                && run.len() < LONG_NUM_MIN
+            {
                 out.push_str(&group_thousands_int_str(&run));
             } else {
                 out.push_str(&run);
@@ -389,6 +444,9 @@ pub fn polish_gost_prose(text: &str, bind_preps: bool) -> String {
     cur = cur.replace(EM_DASH, &EN_DASH.to_string());
     cur = replace_double_dashes(&cur);
 
+    // Protect leading section numbers (e.g. "1.2 Введение") without breaking measurements ("12.5 дБ")
+    cur = stash_leading_section_number(&cur, &mut protected);
+
     // Protect dates, IPs, standards, versions, filenames, section refs
     for pat in PROTECT_PATTERNS.iter() {
         cur = stash(&cur, pat, &mut protected);
@@ -437,8 +495,10 @@ pub fn normalize_quotes_across_inline(text: &str) -> String {
         return text.to_string();
     }
     static MASK_RX: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r"`[^`\n]+`|\$[^$\n]+\$|\[[^\]]+\]\((?:[^()\s]|\([^()\s]*\))+\)|https?://\S+")
-            .unwrap()
+        Regex::new(
+            r"``[^\n]+?``|`[^`\n]+`|\$[^$\n]+\$|\[[^\]]+\]\((?:[^()\s]|\([^()\s]*\))+\)|https?://\S+",
+        )
+        .unwrap()
     });
     let mut masked = Vec::new();
     let mut tmp = String::with_capacity(text.len());

@@ -62,6 +62,7 @@ pub struct RefRegistry {
     pub num_lbl_bib: HashMap<String, String>,
 
     pub footnotes: HashMap<String, String>,
+    pub duplicates: Vec<String>,
     pub has_bib_heading: bool,
     pub uid: usize,
 }
@@ -206,6 +207,9 @@ pub fn collect_refs(
                     *label = Some(lbl.clone());
                     let sec_key = m_num_full.clone().unwrap_or_else(|| title.clone());
                     if let Some(sec_id) = id {
+                        if refs.sec.contains_key(sec_id) {
+                            refs.duplicates.push(format!("@sec:{sec_id}"));
+                        }
                         refs.sec.insert(sec_id.clone(), sec_key.clone());
                         refs.lbl_sec.insert(sec_id.clone(), lbl.clone());
                     }
@@ -235,6 +239,9 @@ pub fn collect_refs(
                 *label = Some(lbl.clone());
                 refs.num_lbl_fig.insert(n_str.clone(), lbl.clone());
                 if let Some(fid) = id {
+                    if refs.fig.contains_key(fid) {
+                        refs.duplicates.push(format!("@fig:{fid}"));
+                    }
                     refs.fig.insert(fid.clone(), n_str.clone());
                     refs.lbl_fig.insert(fid.clone(), lbl.clone());
                 }
@@ -264,6 +271,9 @@ pub fn collect_refs(
                     *label = Some(lbl.clone());
                     refs.num_lbl_tbl.insert(n_str.clone(), lbl.clone());
                     if let Some(tid) = id {
+                        if refs.tbl.contains_key(tid) {
+                            refs.duplicates.push(format!("@tbl:{tid}"));
+                        }
                         refs.tbl.insert(tid.clone(), n_str);
                         refs.lbl_tbl.insert(tid.clone(), lbl);
                     }
@@ -283,6 +293,9 @@ pub fn collect_refs(
                     *num = Some(bare.clone());
                     let lbl = refs.next_label("eq");
                     *label = Some(lbl.clone());
+                    if refs.eq.contains_key(eid) {
+                        refs.duplicates.push(format!("@eq:{eid}"));
+                    }
                     refs.eq.insert(eid.clone(), paren.clone());
                     refs.lbl_eq.insert(eid.clone(), lbl.clone());
                     refs.num_lbl_eq.insert(paren, lbl.clone());
@@ -305,14 +318,23 @@ pub fn collect_refs(
                 *label = Some(lbl.clone());
                 refs.num_lbl_app.insert(letter.clone(), lbl.clone());
                 if let Some(aid) = id {
+                    if refs.app.contains_key(aid) {
+                        refs.duplicates.push(format!("@app:{aid}"));
+                    }
                     refs.app.insert(aid.clone(), letter.clone());
                     refs.lbl_app.insert(aid.clone(), lbl);
                 }
-                let mut app_counters = Counters::default();
+                let mut app_counters = Counters {
+                    h2_root: true,
+                    ..Counters::default()
+                };
                 collect_refs(inner, refs, &mut app_counters, Some(letter.as_str()));
             }
 
             Block::FootnoteDef { id, text } => {
+                if refs.footnotes.contains_key(id) {
+                    refs.duplicates.push(format!("[^{id}]"));
+                }
                 refs.footnotes.insert(id.clone(), text.clone());
             }
 
@@ -329,6 +351,9 @@ pub fn collect_refs(
                         .or_else(|| BIB_K3_RX.captures(ln).map(|c| c[1].to_string()))
                         .or_else(|| BIB_K2_RX.captures(ln).map(|c| c[2].to_string()));
                     if let Some(k) = bib_key {
+                        if refs.bib.contains_key(&k) {
+                            refs.duplicates.push(format!("[@{k}]"));
+                        }
                         refs.bib.insert(k.clone(), idx_str);
                         refs.lbl_bib.insert(k, lbl);
                     }

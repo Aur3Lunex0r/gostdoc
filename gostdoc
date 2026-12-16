@@ -20,14 +20,30 @@ if [[ "${1:-}" == "run" ]]; then
   exec env PYTHONDONTWRITEBYTECODE=1 "${GOSTDOC_PYTHON:-python3}" -B "$@"
 fi
 
-# Determine anchor directory: prefer the target .md file's directory if provided, else $PWD
+# Determine anchor directory: prefer the target .md/.gmd file's directory if provided, else $PWD
 HOST_PWD="$(pwd)"
 ANCHOR_DIR="$HOST_PWD"
-for arg in "$@"; do
-  if [[ "$arg" == *.md ]] && [[ -f "$arg" ]]; then
-    ANCHOR_DIR="$(cd "$(dirname "$arg")" && pwd)"
-    break
-  fi
+OUT_PATH=""
+
+args=("$@")
+for ((idx = 0; idx < ${#args[@]}; idx++)); do
+  arg="${args[$idx]}"
+  case "$arg" in
+    -o|--output)
+      if (( idx + 1 < ${#args[@]} )); then
+        OUT_PATH="${args[$((idx + 1))]}"
+        ((idx++))
+      fi
+      ;;
+    --output=*)
+      OUT_PATH="${arg#--output=}"
+      ;;
+    *.md|*.MD|*.gmd|*.GMD)
+      if [[ "$ANCHOR_DIR" == "$HOST_PWD" ]] && [[ -f "$arg" ]]; then
+        ANCHOR_DIR="$(cd "$(dirname "$arg")" && pwd)"
+      fi
+      ;;
+  esac
 done
 
 # Walk up to .obsidian vault root if inside one
@@ -41,12 +57,42 @@ while [[ "$CUR" != "/" ]]; do
   CUR="$(dirname "$CUR")"
 done
 
+MOUNTED_DIRS=()
 VOL_ARGS=()
-if [[ "$MOUNT_ROOT" != "/" ]]; then
-  VOL_ARGS+=(-v "$MOUNT_ROOT:$MOUNT_ROOT")
+
+add_mount() {
+  local dir="$1"
+  [[ -z "$dir" || "$dir" == "/" || ! -d "$dir" ]] && return 0
+  dir="$(cd "$dir" && pwd)"
+  local existing
+  for existing in "${MOUNTED_DIRS[@]:-}"; do
+    if [[ -n "$existing" ]] && { [[ "$dir" == "$existing" ]] || [[ "$dir" == "$existing/"* ]]; }; then
+      return 0
+    fi
+  done
+  MOUNTED_DIRS+=("$dir")
+  VOL_ARGS+=(-v "$dir:$dir")
+}
+
+add_mount "$MOUNT_ROOT"
+add_mount "$HOST_PWD"
+
+# Support documented ../img/ and ../attachments/ sibling directories when outside an .obsidian vault
+PARENT_ANCHOR="$(dirname "$ANCHOR_DIR")"
+if [[ "$PARENT_ANCHOR" != "/" ]]; then
+  [[ -d "$PARENT_ANCHOR/img" ]] && add_mount "$PARENT_ANCHOR/img"
+  [[ -d "$PARENT_ANCHOR/attachments" ]] && add_mount "$PARENT_ANCHOR/attachments"
 fi
-if [[ "$HOST_PWD" != "/" && "$HOST_PWD" != "$MOUNT_ROOT" && "$HOST_PWD" != "$MOUNT_ROOT/"* ]]; then
-  VOL_ARGS+=(-v "$HOST_PWD:$HOST_PWD")
+
+# Ensure output directory for -o / --output is mounted on host so compiled files persist
+if [[ -n "$OUT_PATH" ]]; then
+  if [[ "$OUT_PATH" == /* ]]; then
+    OUT_DIR="$(dirname "$OUT_PATH")"
+  else
+    OUT_DIR="$(dirname "$HOST_PWD/$OUT_PATH")"
+  fi
+  mkdir -p "$OUT_DIR"
+  add_mount "$OUT_DIR"
 fi
 
 DOCKER_CMD=(docker)
@@ -58,6 +104,7 @@ RUN_UID="${SUDO_UID:-$(id -u)}"
 RUN_GID="${SUDO_GID:-$(id -g)}"
 
 exec "${DOCKER_CMD[@]}" run --rm \
+  --network=none \
   --user "${RUN_UID}:${RUN_GID}" \
   -e HOME=/tmp \
   "${VOL_ARGS[@]}" \

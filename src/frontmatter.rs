@@ -171,35 +171,46 @@ pub fn parse_frontmatter(raw: &str) -> Result<(Frontmatter, String, usize)> {
 static INTERP_RX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\{\{\s*([A-Za-z0-9_.-]+)(?::([^}\s]+))?\s*\}\}").unwrap());
 
-static INLINE_CODE_SPAN_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"`[^`\n]+`").unwrap());
+static INLINE_CODE_SPAN_RX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"``[^\n]+?``|`[^`\n]+`").unwrap());
 
 static MATH_SPAN_RX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\$\$[\s\S]*?\$\$|\$[^$\n]+\$").unwrap());
 
 static NUM_FULL_RX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^([+-]?\d+)(?:\.(\d+))?$").unwrap());
+    Lazy::new(|| Regex::new(r"^([+-]?\d+)(?:\.(\d+))?(%)?$").unwrap());
+
+static NUM_SCI_RX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^([+-]?\d+)(?:\.(\d+))?([eE])([+-]?\d+)$").unwrap());
 
 fn find_code_spans(text: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut offset = 0usize;
-    let mut fence: Option<(&str, usize)> = None;
+    let mut fence: Option<(char, usize, usize)> = None;
+    let mut div_code_start: Option<usize> = None;
 
     for line in text.split_inclusive('\n') {
         let line_end = offset + line.len();
         let st = line.trim();
-        if let Some((delim, start_off)) = fence {
-            if ((delim == "```" || delim == "~~~") && st.starts_with(delim))
-                || (delim == ":::code" && st == ":::")
-            {
+        if let Some((fch, flen, start_off)) = fence {
+            let run = st.chars().take_while(|&c| c == fch).count();
+            if run >= flen && st[run..].trim().is_empty() {
                 spans.push((start_off, line_end));
                 fence = None;
             }
+        } else if let Some(start_off) = div_code_start {
+            if st == ":::" {
+                spans.push((start_off, line_end));
+                div_code_start = None;
+            }
         } else if st.starts_with("```") {
-            fence = Some(("```", offset));
+            let flen = st.chars().take_while(|&c| c == '`').count();
+            fence = Some(('`', flen, offset));
         } else if st.starts_with("~~~") {
-            fence = Some(("~~~", offset));
+            let flen = st.chars().take_while(|&c| c == '~').count();
+            fence = Some(('~', flen, offset));
         } else if st.starts_with(":::code") {
-            fence = Some((":::code", offset));
+            div_code_start = Some(offset);
         } else {
             for m in INLINE_CODE_SPAN_RX.find_iter(line) {
                 spans.push((offset + m.start(), offset + m.end()));
@@ -208,7 +219,10 @@ fn find_code_spans(text: &str) -> Vec<(usize, usize)> {
         offset = line_end;
     }
 
-    if let Some((_, start_off)) = fence {
+    if let Some((_, _, start_off)) = fence {
+        spans.push((start_off, text.len()));
+    }
+    if let Some(start_off) = div_code_start {
         spans.push((start_off, text.len()));
     }
     spans
@@ -233,8 +247,26 @@ fn resolve_json_key<'a>(data: &'a JsonValue, key_path: &str) -> Option<&'a JsonV
 
 fn format_with_spec(val: &JsonValue, fmt_spec: Option<&str>) -> String {
     if let Some(spec) = fmt_spec {
+        if let Some(stripped) = spec.strip_suffix('d') {
+            if let Some(iv) = val.as_i64() {
+                if let Some(width_str) = stripped.strip_prefix('0') {
+                    if let Ok(w) = width_str.parse::<usize>() {
+                        return format!("{iv:0w$}");
+                    }
+                }
+                return iv.to_string();
+            }
+            if let Some(uv) = val.as_u64() {
+                if let Some(width_str) = stripped.strip_prefix('0') {
+                    if let Ok(w) = width_str.parse::<usize>() {
+                        return format!("{uv:0w$}");
+                    }
+                }
+                return uv.to_string();
+            }
+        }
         if let Some(f) = val.as_f64() {
-            // Support common Python format specs like ".2f", ".3e", ".1%", "d", "04d"
+            // Support common Python format specs like ".2f", ".3e", ".2E", ".1%", "d", "04d"
             if let Some(stripped) = spec.strip_suffix('f') {
                 if let Some(prec_str) = stripped.strip_prefix('.') {
                     if let Ok(prec) = prec_str.parse::<usize>() {
@@ -256,6 +288,16 @@ fn format_with_spec(val: &JsonValue, fmt_spec: Option<&str>) -> String {
                     if let Ok(prec) = prec_str.parse::<usize>() {
                         return format!("{f:.prec$e}");
                     }
+                } else if stripped.is_empty() {
+                    return format!("{f:e}");
+                }
+            } else if let Some(stripped) = spec.strip_suffix('E') {
+                if let Some(prec_str) = stripped.strip_prefix('.') {
+                    if let Ok(prec) = prec_str.parse::<usize>() {
+                        return format!("{f:.prec$E}");
+                    }
+                } else if stripped.is_empty() {
+                    return format!("{f:E}");
                 }
             } else if let Some(stripped) = spec.strip_suffix('d') {
                 let iv = f.round() as i64;
@@ -283,6 +325,7 @@ fn format_interp_value(val: &JsonValue, fmt_spec: Option<&str>, in_math: bool) -
     if let Some(caps) = NUM_FULL_RX.captures(&rendered) {
         let mut int_part = caps[1].to_string();
         let frac_part = caps.get(2).map(|m| m.as_str());
+        let has_pct = caps.get(3).is_some();
         if !in_math {
             int_part = group_thousands_int_str(&int_part);
         }
@@ -298,7 +341,39 @@ fn format_interp_value(val: &JsonValue, fmt_spec: Option<&str>, in_math: bool) -
         if !in_math && out.starts_with('-') {
             out = format!("{MINUS}{}", &out[1..]);
         }
+        if has_pct {
+            if in_math {
+                out.push_str(r"\%");
+            } else {
+                out.push('%');
+            }
+        }
         return out;
+    }
+    if let Some(caps) = NUM_SCI_RX.captures(&rendered) {
+        let mut int_part = caps[1].to_string();
+        let frac_part = caps.get(2).map(|m| m.as_str());
+        let exp_ch = &caps[3];
+        let mut exp_part = caps[4].to_string();
+        if !in_math {
+            if int_part.starts_with('-') {
+                int_part = format!("{MINUS}{}", &int_part[1..]);
+            }
+            if exp_part.starts_with('-') {
+                exp_part = format!("{MINUS}{}", &exp_part[1..]);
+            }
+            return if let Some(frac) = frac_part {
+                format!("{int_part},{frac}{exp_ch}{exp_part}")
+            } else {
+                format!("{int_part}{exp_ch}{exp_part}")
+            };
+        } else {
+            return if let Some(frac) = frac_part {
+                format!(r"{int_part}{{,}}{frac}\cdot 10^{{{exp_part}}}")
+            } else {
+                format!(r"{int_part}\cdot 10^{{{exp_part}}}")
+            };
+        }
     }
     rendered
 }

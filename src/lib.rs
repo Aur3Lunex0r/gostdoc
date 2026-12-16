@@ -45,7 +45,12 @@ pub fn generate_latex_from_file(md_path: &Path) -> Result<String> {
 
 /// Generates complete XeLaTeX source from raw Markdown text and a base directory for data/images.
 pub fn generate_latex_from_str(raw: &str, base_dir: &Path) -> Result<String> {
-    let (meta, body, _fm_lines) = frontmatter::parse_frontmatter(raw)?;
+    let clean_raw = if raw.contains('\0') {
+        raw.replace('\0', "")
+    } else {
+        raw.to_string()
+    };
+    let (meta, body, _fm_lines) = frontmatter::parse_frontmatter(&clean_raw)?;
     let (interpolated, trace_msg) = frontmatter::interpolate_data(&body, &meta, base_dir)?;
     if let Some(msg) = trace_msg {
         eprintln!("{msg}");

@@ -1,1 +1,13 @@
+/target/
 *.pdf
+*.aux
+*.log
+*.toc
+*.out
+
+# AI Studio dev server shim
+/package.json
+/package-lock.json
+/node_modules/
+/.dev-server.mjs
+
