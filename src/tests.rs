@@ -497,5 +497,18 @@ fn test_lint_structural_gost_rules() {
     assert!(errs.iter().any(|e| e.contains("[LIST]") && e.contains("ё)")), "errs: {errs:?}");
 }
 
-
-
+#[test]
+fn test_heading_no_singlespacing_skip_and_inline_code_size() {
+    let md = concat!(
+        "---\npreset: none\n---\n",
+        "# ОСНОВНАЯ ЧАСТЬ\n",
+        "Обычный абзац перед подразделом.\n\n",
+        "## Приоритеты устранения\n",
+        "- В первую очередь: закрыть IDOR на `/files/12345.pdf`.\n",
+    );
+    let tex = generate_latex_from_str(md, Path::new(".")).unwrap();
+    assert!(!tex.contains(r"\singlespacing"), "found \\singlespacing which injects \\vskip\\baselineskip");
+    assert!(tex.contains(r"\setstretch{1}"));
+    assert!(tex.contains(r"\setmonofont{Courier New}%"));
+    assert!(tex.contains(r"{\ttfamily /files/12345.pdf}"), "got: {tex}");
+}

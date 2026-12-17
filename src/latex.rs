@@ -559,14 +559,10 @@ pub fn render_inline(
         let tok = m.as_str();
         if tok.starts_with("``") && tok.ends_with("``") && tok.len() >= 4 {
             let inner = escape_latex_breakable(tok[2..tok.len() - 2].trim());
-            parts.push_str(&format!(
-                r"{{\ttfamily\fontsize{{12pt}}{{14pt}}\selectfont {inner}}}"
-            ));
+            parts.push_str(&format!(r"{{\ttfamily {inner}}}"));
         } else if tok.starts_with('`') && tok.ends_with('`') && tok.len() >= 2 {
             let inner = escape_latex_breakable(&tok[1..tok.len() - 1]);
-            parts.push_str(&format!(
-                r"{{\ttfamily\fontsize{{12pt}}{{14pt}}\selectfont {inner}}}"
-            ));
+            parts.push_str(&format!(r"{{\ttfamily {inner}}}"));
         } else if tok.starts_with('$') && tok.ends_with('$') && tok.len() >= 2 {
             parts.push_str(&render_breakable_math(&tok[1..tok.len() - 1]));
         } else if tok.starts_with("[^") && tok.ends_with(']') {
@@ -1100,7 +1096,7 @@ fn render_blocks(
                 out.push_str(&format!(
                     "\\vspace{{0.35\\baselineskip}}\n\
                      \\noindent\\begin{{minipage}}{{\\linewidth}}\n\
-                     \\centering\\singlespacing{lbl_anchor}\n\
+                     \\centering\\setstretch{{1}}{lbl_anchor}\n\
                      \\includegraphics[{img_opt}]{{\\detokenize{{{path_str}}}}}\\par\n\
                      {expl_tex}\
                      \\vspace{{0.35em}}\n\
@@ -1207,7 +1203,7 @@ fn render_blocks(
 
                 out.push_str(&format!(
                     "\\begingroup\n\
-                     \\singlespacing\n\
+                     \\setstretch{{1}}\n\
                      \\fontsize{{12pt}}{{14pt}}\\selectfont\n\
                      \\hyphenpenalty=50\\exhyphenpenalty=50\n\
                      \\setlength{{\\tabcolsep}}{{{tabcolsep_pt:.1}pt}}\n\
@@ -1296,7 +1292,7 @@ fn render_blocks(
                     "\\clearpage\n\
                      \\phantomsection{lbl_cmd}\n\
                      \\addcontentsline{{toc}}{{section}}{{{toc_text}}}\n\
-                     {{\\centering\\singlespacing {}\\par}}\n\
+                     {{\\centering\\setstretch{{1}} {}\\par}}\n\
                      \\nopagebreak[4]\n\n",
                     vis_lines.join("\\\\\n")
                 ));
@@ -1394,7 +1390,7 @@ fn build_titlepage_latex(meta: &Frontmatter) -> String {
     format!(
         "\\begin{{titlepage}}\n\
          \\thispagestyle{{empty}}\n\
-         \\singlespacing\n\
+         \\setstretch{{1}}\n\
          \\fontsize{{14pt}}{{17pt}}\\selectfont\n\
          \\setlength{{\\parindent}}{{0pt}}\n\
          \\begin{{center}}\n\
@@ -1465,8 +1461,8 @@ pub fn render_document(
   \newfontfamily\cyrillicfontsf{Liberation Serif}%
 }
 \IfFontExistsTF{Courier New}{%
-  \setmonofont{Courier New}[Scale=0.86]%
-  \newfontfamily\cyrillicfonttt{Courier New}[Scale=0.86]%
+  \setmonofont{Courier New}%
+  \newfontfamily\cyrillicfonttt{Courier New}%
 }{%
   \setmonofont{Liberation Mono}[Scale=0.86]%
   \newfontfamily\cyrillicfonttt{Liberation Mono}[Scale=0.86]%
@@ -1560,7 +1556,7 @@ pub fn render_document(
 \makeatletter
 \newcommand{\gostToc}{%
   {\centering\textbf{СОДЕРЖАНИЕ}\par}\vspace{0.15\baselineskip}%
-  {\singlespacing\@starttoc{toc}}%
+  {\setstretch{1}\@starttoc{toc}}%
 }
 \makeatother
 
@@ -1569,14 +1565,14 @@ pub fn render_document(
   \clearpage
   \phantomsection#1%
   \addcontentsline{toc}{section}{#2}%
-  {\centering\singlespacing\textbf{#2}\par}%
+  {\centering\setstretch{1}\textbf{#2}\par}%
   \nopagebreak[4]%
 }
 \newcommand{\gostHOneNum}[2]{%
   \clearpage
   \phantomsection#1%
   \addcontentsline{toc}{section}{#2}%
-  {\raggedright\singlespacing\hspace*{1.25cm}\textbf{#2}\par}%
+  {\raggedright\setstretch{1}\hspace*{1.25cm}\textbf{#2}\par}%
   \nopagebreak[4]%
 }
 \newcommand{\gostHTwo}[2]{%
@@ -1584,7 +1580,7 @@ pub fn render_document(
   \vspace{0.3\baselineskip}%
   \phantomsection#1%
   \addcontentsline{toc}{subsection}{#2}%
-  {\raggedright\singlespacing\hspace*{1.25cm}\textbf{#2}\par}%
+  {\raggedright\setstretch{1}\hspace*{1.25cm}\textbf{#2}\par}%
   \nopagebreak[4]%
 }
 \newcommand{\gostHThree}[2]{%
@@ -1592,14 +1588,14 @@ pub fn render_document(
   \vspace{0.2\baselineskip}%
   \phantomsection#1%
   \addcontentsline{toc}{subsubsection}{#2}%
-  {\raggedright\singlespacing\hspace*{1.25cm}\textit{#2}\par}%
+  {\raggedright\setstretch{1}\hspace*{1.25cm}\textit{#2}\par}%
   \nopagebreak[4]%
 }
 \newcommand{\gostHFour}[2]{%
   \needspace{3\baselineskip}%
   \vspace{0.15\baselineskip}%
   \phantomsection#1%
-  {\raggedright\singlespacing\hspace*{1.25cm}#2\par}%
+  {\raggedright\setstretch{1}\hspace*{1.25cm}#2\par}%
   \nopagebreak[4]%
 }
 
