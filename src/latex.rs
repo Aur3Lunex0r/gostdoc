@@ -41,6 +41,43 @@ pub fn escape_latex_text(s: &str) -> String {
     out
 }
 
+/// Normalizes code listing text for Verbatim: unifies newlines, expands tabs to 4 spaces,
+/// strips invisible BOM/zero-width chars and trailing spaces (preventing ghost wrap lines),
+/// and trims leading/trailing empty lines without touching interior blank lines.
+fn normalize_code_block_text(raw: &str) -> String {
+    let norm = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<String> = norm
+        .split('\n')
+        .map(|ln| {
+            let mut expanded = String::with_capacity(ln.len());
+            let mut col = 0usize;
+            for ch in ln.chars() {
+                if matches!(ch, '\u{FEFF}' | '\u{200B}' | '\u{2060}') {
+                    continue;
+                }
+                if ch == '\t' {
+                    let spaces = 4 - (col % 4);
+                    for _ in 0..spaces {
+                        expanded.push(' ');
+                    }
+                    col += spaces;
+                } else {
+                    expanded.push(ch);
+                    col += 1;
+                }
+            }
+            expanded.trim_end_matches(' ').to_string()
+        })
+        .collect();
+    while lines.first().is_some_and(|l| l.is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
 /// Escapes plain text (without internal `\x00...\x00` placeholders) and inserts `\allowbreak{}`
 /// inside ultra-long unbroken tokens (>= 40 chars) or >= 16-digit numbers.
 fn escape_latex_breakable_plain(s: &str) -> String {
@@ -168,6 +205,9 @@ static SEC_EXPL_RX: Lazy<Regex> = Lazy::new(|| {
 static APP_EXPL_RX: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)(?P<pre>(?:приложени[а-яё]*|прил\.)\s+)?@app:(?P<key>[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)*)").unwrap()
 });
+static LST_EXPL_RX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?P<pre>(?:листинг[а-яё]*)\s+)?@lst:(?P<key>[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)*)").unwrap()
+});
 static BIB_EXPL_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"\[(@[^\]]+)\]").unwrap());
 static BIB_COMMA_LIST_RX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^@[A-Za-z0-9_:-]+(?:\s*,\s*@[A-Za-z0-9_:-]+)+$").unwrap());
@@ -184,6 +224,9 @@ static PLAIN_SEC_RX: Lazy<Regex> = Lazy::new(|| {
 });
 static PLAIN_APP_RX: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)\b(?P<pre>(?:приложени[а-яё]*|прил\.)\s+)(?P<num>[А-ЯЁA-Z])\b").unwrap()
+});
+static PLAIN_LST_RX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)\b(?P<pre>(?:листинг[а-яё]*)\s+)(?P<num>[А-ЯЁA-Z]\.\d+|\d+(?:\.\d+)?)\b").unwrap()
 });
 static PLAIN_EQ_RX: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)\b(?P<pre>(?:формул[а-яё]*|уравнени[а-яё]*|выражени[а-яё]*)\s+)\((?P<num1>[А-ЯЁA-Z]\.\d+|\d+(?:\.\d+)?)\)(?:(?P<sep>\s*[–\-]\s*)\((?P<num2>[А-ЯЁA-Z]\.\d+|\d+(?:\.\d+)?)\))?").unwrap()
@@ -319,11 +362,12 @@ fn polish_and_link_plain(
             cur = out;
         }
 
-        let expl_specs: [(&str, &Regex); 4] = [
+        let expl_specs: [(&str, &Regex); 5] = [
             ("fig", &FIG_EXPL_RX),
             ("tbl", &TBL_EXPL_RX),
             ("sec", &SEC_EXPL_RX),
             ("app", &APP_EXPL_RX),
+            ("lst", &LST_EXPL_RX),
         ];
         for (kind, rx) in expl_specs {
             let mut out = String::with_capacity(cur.len());
@@ -404,11 +448,12 @@ fn polish_and_link_plain(
 
         // 2. Plain-text automatic cross-reference linking
         if auto_link {
-            let plain_specs: [(&str, &Regex); 4] = [
+            let plain_specs: [(&str, &Regex); 5] = [
                 ("fig", &PLAIN_FIG_RX),
                 ("tbl", &PLAIN_TBL_RX),
                 ("sec", &PLAIN_SEC_RX),
                 ("app", &PLAIN_APP_RX),
+                ("lst", &PLAIN_LST_RX),
             ];
             for (kind, rx) in plain_specs {
                 let mut out = String::with_capacity(cur.len());
@@ -861,18 +906,52 @@ fn render_blocks(
                 prev_was_bib_heading = false;
             }
 
-            Block::Code { text, .. } => {
-                let verb_opts = "fontsize=\\fontsize{12pt}{18pt}\\selectfont,breaklines=true,breakanywhere=true,breaksymbolleft={},breaksymbolright={}";
-                if !text.contains(r"\end{Verbatim}") {
+            Block::Code {
+                text,
+                caption,
+                num,
+                label,
+                ..
+            } => {
+                let clean_text = normalize_code_block_text(text);
+                if caption.is_some() || num.is_some() {
+                    let l_num = num.as_deref().unwrap_or("1");
+                    let full_cap = match caption.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        Some(c) => format!("Листинг {l_num} – {c}"),
+                        None => format!("Листинг {l_num}"),
+                    };
+                    let cap_tex = render_inline(&full_cap, Some(refs), true, false, false, true);
+                    let lbl_anchor = label
+                        .as_ref()
+                        .map(|l| format!("\\phantomsection\\label{{{l}}}"))
+                        .unwrap_or_default();
                     out.push_str(&format!(
-                        "\\vspace{{0.25\\baselineskip}}\n\
-                         \\begingroup\n\
-                         \\setlength{{\\topsep}}{{0pt}}\\setlength{{\\partopsep}}{{0pt}}\n\
+                        "\\needspace{{4\\baselineskip}}\n\
+                         \\vspace{{0.35\\baselineskip}}\n\
+                         {{\\noindent\\setstretch{{1}}{lbl_anchor}\\fontsize{{14pt}}{{17pt}}\\selectfont {cap_tex}\\par}}\n\
+                         \\nopagebreak[4]%\n"
+                    ));
+                } else {
+                    out.push_str("\\vspace{0.25\\baselineskip}\\nopagebreak[4]\n");
+                }
+
+                let verb_opts = "fontsize=\\fontsize{12pt}{14pt}\\selectfont,formatcom=\\setstretch{1},tabsize=4,breaklines=true,breakanywhere=true,breakcollapsespaces=true,breaksymbolleft={},breaksymbolright={},listparameters={\\setlength{\\topsep}{0pt}\\setlength{\\partopsep}{0pt}\\setlength{\\parsep}{0pt}\\setlength{\\itemsep}{0pt}\\setlength{\\parskip}{0pt}}";
+                if !clean_text.contains(r"\end{Verbatim}") {
+                    out.push_str(&format!(
+                        "\\begingroup\n\
+                         \\setstretch{{1}}%\n\
+                         \\setlength{{\\parindent}}{{0pt}}%\n\
+                         \\setlength{{\\parskip}}{{0pt}}%\n\
+                         \\finalhyphendemerits=0%\n\
+                         \\linepenalty=10000%\n\
                          \\begin{{Verbatim}}[{verb_opts}]\n"
                     ));
-                    out.push_str(text);
-                    if !text.ends_with('\n') {
-                        out.push('\n');
+                    if !clean_text.is_empty() {
+                        out.push_str(&clean_text);
+                        if !clean_text.ends_with('\n') {
+                            out.push('\n');
+                        }
                     }
                     out.push_str(
                         "\\end{Verbatim}\n\
@@ -884,21 +963,26 @@ fn render_blocks(
                     let mut env_idx = 1usize;
                     let env_name = loop {
                         let cand = format!("GostVerb{env_idx}");
-                        if !text.contains(&format!(r"\end{{{cand}}}")) {
+                        if !clean_text.contains(&format!(r"\end{{{cand}}}")) {
                             break cand;
                         }
                         env_idx += 1;
                     };
                     out.push_str(&format!(
-                        "\\vspace{{0.25\\baselineskip}}\n\
-                         \\begingroup\n\
-                         \\setlength{{\\topsep}}{{0pt}}\\setlength{{\\partopsep}}{{0pt}}\n\
+                        "\\begingroup\n\
+                         \\setstretch{{1}}%\n\
+                         \\setlength{{\\parindent}}{{0pt}}%\n\
+                         \\setlength{{\\parskip}}{{0pt}}%\n\
+                         \\finalhyphendemerits=0%\n\
+                         \\linepenalty=10000%\n\
                          \\DefineVerbatimEnvironment{{{env_name}}}{{Verbatim}}{{{verb_opts}}}\n\
                          \\begin{{{env_name}}}\n"
                     ));
-                    out.push_str(text);
-                    if !text.ends_with('\n') {
-                        out.push('\n');
+                    if !clean_text.is_empty() {
+                        out.push_str(&clean_text);
+                        if !clean_text.ends_with('\n') {
+                            out.push('\n');
+                        }
                     }
                     out.push_str(&format!(
                         "\\end{{{env_name}}}\n\

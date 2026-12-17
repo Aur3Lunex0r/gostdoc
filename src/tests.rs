@@ -512,3 +512,53 @@ fn test_heading_no_singlespacing_skip_and_inline_code_size() {
     assert!(tex.contains(r"\setmonofont{Courier New}%"));
     assert!(tex.contains(r"{\ttfamily /files/12345.pdf}"), "got: {tex}");
 }
+
+#[test]
+fn test_code_listing_single_spacing_no_ghost_lines_and_gost_captions() {
+    let md = concat!(
+        "---\npreset: none\n---\n",
+        "# ХОД РАБОТЫ\n",
+        "Реализация шифрования представлена в листинге @lst:enc (см. также листинг 1) и в приложении (листинг А.1).\n\n",
+        ": Алгоритм RSA {#lst:enc}\n\n",
+        "```python\n\n",
+        "\tdef encrypt(m, e, n):   \n",
+        "    return pow(m, e, n)   \n\n",
+        "```\n\n",
+        ":::appendix А (обязательное) Листинги программы {#app:code}\n\n",
+        "Листинг А.1 – Скрипт проверки {#lst:chk}\n\n",
+        "```bash\n",
+        "echo ok\n",
+        "```\n\n",
+        ":::\n",
+    );
+    let errs = lint_markdown_str(md, Path::new("."));
+    assert!(errs.is_empty(), "Unexpected lint errors: {errs:?}");
+
+    let tex = generate_latex_from_str(md, Path::new(".")).unwrap();
+
+    // Must use single spacing (\setstretch{1}) and 12pt/14pt (never 12pt/18pt or \singlespacing)
+    assert!(!tex.contains(r"\singlespacing"));
+    assert!(!tex.contains(r"\fontsize{12pt}{18pt}"));
+    assert!(tex.contains(r"fontsize=\fontsize{12pt}{14pt}\selectfont"));
+    assert!(tex.contains(r"formatcom=\setstretch{1}"));
+    assert!(tex.contains(r"listparameters={\setlength{\topsep}{0pt}\setlength{\partopsep}{0pt}\setlength{\parsep}{0pt}\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}}"));
+    assert!(tex.contains("\\setstretch{1}%\n\\setlength{\\parindent}{0pt}%"));
+
+    // Leading/trailing blank lines, tabs, and trailing spaces inside code block must be cleaned
+    assert!(
+        tex.contains("]\n    def encrypt(m, e, n):\n    return pow(m, e, n)\n\\end{Verbatim}"),
+        "got: {tex}"
+    );
+    assert!(!tex.contains("\tdef encrypt"));
+
+    // GOST captions above listings + clickable @lst and plain "листинг" links
+    assert!(tex.contains("Листинг 1 – Алгоритм RSA"));
+    assert!(tex.contains("Листинг А.1 – Скрипт проверки"));
+    assert!(tex.contains(r"\hyperref[gost-ref-lst-"));
+
+    // Broken @lst reference must be caught by linter
+    let bad_md = "---\npreset: none\n---\n# ТЕСТ\nСмотри @lst:missing.\n";
+    let bad_errs = lint_markdown_str(bad_md, Path::new("."));
+    assert!(bad_errs.iter().any(|e| e.contains("@lst:missing")), "errs: {bad_errs:?}");
+}
+

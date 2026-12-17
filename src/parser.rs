@@ -41,6 +41,10 @@ pub enum Block {
     Code {
         lang: String,
         text: String,
+        caption: Option<String>,
+        id: Option<String>,
+        num: Option<String>,
+        label: Option<String>,
     },
     Equation {
         expr: String,
@@ -86,7 +90,7 @@ pub enum Block {
 static FN_DEF_RX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^\[\^([A-Za-z0-9_-]+)\]:\s*(.+)$").unwrap());
 static FENCE_OPEN_RX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^(`{3,}|~{3,})([A-Za-z0-9_+-]*)\s*$").unwrap());
+    Lazy::new(|| Regex::new(r"^(`{3,}|~{3,})([A-Za-z0-9_+-]*)(?:\s*\{([^}]*)\})?\s*$").unwrap());
 static DIV_OPEN_RX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^:::([A-Za-z0-9_-]+)(.*)$").unwrap());
 static APP_ARG_RX: Lazy<Regex> = Lazy::new(|| {
@@ -120,11 +124,42 @@ static TCAP_PLAIN_RX: Lazy<Regex> = Lazy::new(|| {
 });
 static TCAP_COLON_RX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^:\s+(.+?)(?:\s*\{#tbl:([A-Za-z0-9_:-]+)\})?\s*$").unwrap());
+static LCAP_PLAIN_RX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^(?:Листинг\s+[А-ЯЁA-Z0-9.]+\s*[—–\-]\s*)(.+?)(?:\s*\{#lst:([A-Za-z0-9_:-]+)\})?\s*$")
+        .unwrap()
+});
+static LCAP_COLON_RX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^:\s+(.+?)\s*\{#lst:([A-Za-z0-9_:-]+)\}\s*$").unwrap());
+static LST_ID_ATTR_RX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"#lst:([A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)*)").unwrap());
+static LST_CAP_ATTR_RX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r#"caption\s*=\s*"([^"]+)""#).unwrap());
 static TBL_SEP_LINE_RX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^\|?[\s:|\-]+\|[\s:|\-]*$").unwrap());
 static LIST_ITEM_RX: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)^(?:([-*–])\s+|(\d+[.)]|[а-яёa-z]\))\s+)(.+)$").unwrap()
 });
+
+fn parse_code_attrs(attrs: &str) -> (Option<String>, Option<String>) {
+    let lst_id = LST_ID_ATTR_RX.captures(attrs).map(|c| c[1].to_string());
+    let cap = LST_CAP_ATTR_RX
+        .captures(attrs)
+        .map(|c| c[1].trim().trim_end_matches('.').to_string())
+        .filter(|s| !s.is_empty());
+    (lst_id, cap)
+}
+
+fn split_code_div_arg(arg: &str) -> (String, Option<String>, Option<String>) {
+    let trimmed = arg.trim();
+    if let (Some(open), Some(close)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if open < close {
+            let lang = trimmed[..open].trim().to_string();
+            let (id, cap) = parse_code_attrs(&trimmed[open + 1..close]);
+            return (lang, id, cap);
+        }
+    }
+    (trimmed.to_string(), None, None)
+}
 
 fn is_table_sep_line(s: &str) -> bool {
     s.contains('-') && TBL_SEP_LINE_RX.is_match(s)
@@ -200,12 +235,39 @@ pub fn parse_blocks(body: &str) -> Vec<Block> {
             continue;
         }
 
+        // Optional listing caption directly before code block: `Листинг N – ...` or `: Caption {#lst:id}`
+        let mut pending_lst_caption: Option<String> = None;
+        let mut pending_lst_id: Option<String> = None;
+        if let Some(lc) = LCAP_PLAIN_RX.captures(st).or_else(|| LCAP_COLON_RX.captures(st)) {
+            let mut j = i + 1;
+            while j < n && trim_md_line(lines[j]).is_empty() {
+                j += 1;
+            }
+            if j < n {
+                let next_st = trim_md_line(lines[j]);
+                let is_next_code = FENCE_OPEN_RX.is_match(next_st)
+                    || DIV_OPEN_RX
+                        .captures(next_st)
+                        .is_some_and(|c| c[1].eq_ignore_ascii_case("code"));
+                if is_next_code {
+                    pending_lst_caption = Some(lc[1].trim().trim_end_matches('.').to_string());
+                    pending_lst_id = lc.get(2).map(|m| m.as_str().to_string());
+                    i = j;
+                    st = trim_md_line(lines[i]);
+                }
+            }
+        }
+
         // Fenced code blocks ```lang ... ``` or ~~~lang ... ~~~ (supports 3+ fence chars)
         if let Some(caps) = FENCE_OPEN_RX.captures(st) {
             let fence_str = &caps[1];
             let fence_char = fence_str.chars().next().unwrap_or('`');
             let fence_len = fence_str.len();
             let lang = caps[2].to_string();
+            let (attr_id, attr_cap) = caps
+                .get(3)
+                .map(|m| parse_code_attrs(m.as_str()))
+                .unwrap_or((None, None));
             i += 1;
             let mut code_lines = Vec::new();
             while i < n {
@@ -221,6 +283,10 @@ pub fn parse_blocks(body: &str) -> Vec<Block> {
             blocks.push(Block::Code {
                 lang,
                 text: code_lines.join("\n"),
+                caption: pending_lst_caption.or(attr_cap),
+                id: pending_lst_id.or(attr_id),
+                num: None,
+                label: None,
             });
             continue;
         }
@@ -248,10 +314,17 @@ pub fn parse_blocks(body: &str) -> Vec<Block> {
             }
             let inner_text = inner_lines.join("\n");
             match kind.as_str() {
-                "code" => blocks.push(Block::Code {
-                    lang: arg,
-                    text: inner_text,
-                }),
+                "code" => {
+                    let (code_lang, attr_id, attr_cap) = split_code_div_arg(&arg);
+                    blocks.push(Block::Code {
+                        lang: code_lang,
+                        text: inner_text,
+                        caption: pending_lst_caption.or(attr_cap),
+                        id: pending_lst_id.or(attr_id),
+                        num: None,
+                        label: None,
+                    });
+                }
                 "where" => blocks.push(Block::Where {
                     lines: inner_lines
                         .into_iter()

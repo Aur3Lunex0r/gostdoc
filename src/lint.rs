@@ -12,7 +12,7 @@ static FORBIDDEN_APP_LETTERS: &[char] = &['Ё', 'З', 'Й', 'О', 'Ч', 'Ъ', '�
 static FORBIDDEN_LIST_LETTERS: &[char] = &['ё', 'з', 'й', 'о', 'ч', 'ъ', 'ы', 'ь'];
 
 static REF_EXPLICIT_RX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"@(eq|fig|tbl|sec|app):([A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)*)").unwrap()
+    Regex::new(r"@(eq|fig|tbl|sec|app|lst):([A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)*)").unwrap()
 });
 static BIB_REF_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"\[(@[^\]]+)\]").unwrap());
 static BIB_KEY_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"@([A-Za-z0-9_:-]+)").unwrap());
@@ -356,6 +356,12 @@ fn check_blocks(
                 check_inline_refs(header, refs, errors, reported);
                 for r in rows {
                     check_inline_refs(r, refs, errors, reported);
+                }
+                prev_was_eq = false;
+            }
+            Block::Code { caption, .. } => {
+                if let Some(cap) = caption {
+                    check_inline_refs(cap, refs, errors, reported);
                 }
                 prev_was_eq = false;
             }

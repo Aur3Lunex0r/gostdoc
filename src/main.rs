@@ -399,4 +399,3 @@ mod cli_tests {
         );
     }
 }
-

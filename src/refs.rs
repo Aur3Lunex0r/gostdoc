@@ -36,6 +36,7 @@ pub struct Counters {
     pub fig: usize,
     pub tbl: usize,
     pub eq: usize,
+    pub lst: usize,
 }
 
 #[derive(Debug, Default)]
@@ -46,6 +47,7 @@ pub struct RefRegistry {
     pub sec: HashMap<String, String>,
     pub app: HashMap<String, String>,
     pub bib: HashMap<String, String>,
+    pub lst: HashMap<String, String>,
 
     pub lbl_eq: HashMap<String, String>,
     pub lbl_fig: HashMap<String, String>,
@@ -53,6 +55,7 @@ pub struct RefRegistry {
     pub lbl_sec: HashMap<String, String>,
     pub lbl_app: HashMap<String, String>,
     pub lbl_bib: HashMap<String, String>,
+    pub lbl_lst: HashMap<String, String>,
 
     pub num_lbl_eq: HashMap<String, String>,
     pub num_lbl_fig: HashMap<String, String>,
@@ -60,6 +63,7 @@ pub struct RefRegistry {
     pub num_lbl_sec: HashMap<String, String>,
     pub num_lbl_app: HashMap<String, String>,
     pub num_lbl_bib: HashMap<String, String>,
+    pub num_lbl_lst: HashMap<String, String>,
 
     pub footnotes: HashMap<String, String>,
     pub duplicates: Vec<String>,
@@ -81,6 +85,7 @@ impl RefRegistry {
             "sec" => self.sec.get(key),
             "app" => self.app.get(key),
             "bib" => self.bib.get(key),
+            "lst" => self.lst.get(key),
             _ => None,
         }
     }
@@ -93,6 +98,7 @@ impl RefRegistry {
             "sec" => self.lbl_sec.get(key),
             "app" => self.lbl_app.get(key),
             "bib" => self.lbl_bib.get(key),
+            "lst" => self.lbl_lst.get(key),
             _ => None,
         }
     }
@@ -111,6 +117,7 @@ impl RefRegistry {
                 .get(num)
                 .or_else(|| self.num_lbl_app.get(&num.to_uppercase())),
             "bib" => self.num_lbl_bib.get(num),
+            "lst" => self.num_lbl_lst.get(num),
             _ => None,
         }
     }
@@ -276,6 +283,33 @@ pub fn collect_refs(
                         }
                         refs.tbl.insert(tid.clone(), n_str);
                         refs.lbl_tbl.insert(tid.clone(), lbl);
+                    }
+                }
+            }
+
+            Block::Code {
+                caption,
+                id,
+                num,
+                label,
+                ..
+            } => {
+                if caption.is_some() || id.is_some() {
+                    counters.lst += 1;
+                    let n_str = match app_prefix {
+                        Some(pref) => format!("{pref}.{}", counters.lst),
+                        None => counters.lst.to_string(),
+                    };
+                    *num = Some(n_str.clone());
+                    let lbl = refs.next_label("lst");
+                    *label = Some(lbl.clone());
+                    refs.num_lbl_lst.insert(n_str.clone(), lbl.clone());
+                    if let Some(lid) = id {
+                        if refs.lst.contains_key(lid) {
+                            refs.duplicates.push(format!("@lst:{lid}"));
+                        }
+                        refs.lst.insert(lid.clone(), n_str);
+                        refs.lbl_lst.insert(lid.clone(), lbl);
                     }
                 }
             }
