@@ -93,9 +93,10 @@ static FENCE_OPEN_RX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^(`{3,}|~{3,})([A-Za-z0-9_+-]*)(?:\s*\{([^}]*)\})?\s*$").unwrap());
 static DIV_OPEN_RX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^:::([A-Za-z0-9_-]+)(.*)$").unwrap());
+static APP_ID_END_RX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\s*\{#app:([A-Za-z0-9_:-]+)\}\s*$").unwrap());
 static APP_ARG_RX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^([А-ЯЁA-Z0-9]+)(?:\s+\(([^)]+)\))?(?:\s+(.*?))?(?:\s*\{#app:([A-Za-z0-9_:-]+)\})?$")
-        .unwrap()
+    Regex::new(r"^([А-ЯЁа-яёA-Za-z0-9]+)(?:\s+\(([^)]+)\))?(?:\s+(.*))?$").unwrap()
 });
 static EQ_SINGLE_RX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^\$\$(.+?)\$\$\s*(?:\{#eq:([A-Za-z0-9_:-]+)\})?\s*$").unwrap());
@@ -339,15 +340,22 @@ pub fn parse_blocks(body: &str) -> Vec<Block> {
                     blocks: parse_blocks(&inner_text),
                 }),
                 "appendix" => {
-                    let (letter, status, title, id) = if let Some(mc) = APP_ARG_RX.captures(&arg) {
+                    let mut clean_arg = arg.clone();
+                    let id = if let Some(idc) = APP_ID_END_RX.captures(&arg) {
+                        let start = idc.get(0).unwrap().start();
+                        clean_arg = arg[..start].trim().to_string();
+                        Some(idc[1].to_string())
+                    } else {
+                        None
+                    };
+                    let (letter, status, title) = if let Some(mc) = APP_ARG_RX.captures(&clean_arg) {
                         (
                             mc[1].to_uppercase(),
                             mc.get(2).map(|m| m.as_str().trim().to_string()).unwrap_or_default(),
                             mc.get(3).map(|m| m.as_str().trim().to_string()).unwrap_or_default(),
-                            mc.get(4).map(|m| m.as_str().to_string()),
                         )
                     } else {
-                        ("А".to_string(), String::new(), arg, None)
+                        ("А".to_string(), String::new(), clean_arg)
                     };
                     blocks.push(Block::Appendix {
                         letter,

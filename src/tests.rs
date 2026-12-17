@@ -634,11 +634,11 @@ fn test_gost_732_2017_automated_compliance() {
     let tex = generate_latex_from_str(md, &dir).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 
-    // p. 5.6.2 & 6.2.1: combined structural element -> centered ALL CAPS
-    assert!(tex.contains(r"\gostHOneStruct{\label{gost-ref-sec-1}}{ОПРЕДЕЛЕНИЯ, ОБОЗНАЧЕНИЯ И СОКРАЩЕНИЯ}"), "got: {tex}");
+    // p. 5.6.2 & 6.2.1: combined structural element -> centered ALL CAPS (with NBSP before short preposition/conjunction)
+    assert!(tex.contains(r"\gostHOneStruct{}{ОПРЕДЕЛЕНИЯ, ОБОЗНАЧЕНИЯ И~СОКРАЩЕНИЯ}"), "got: {tex}");
 
     // p. 6.2.3 & 6.1.1: numbered H1 -> sentence case with uniform bold Times New Roman (no ALL CAPS, no \ttfamily)
-    assert!(tex.contains(r"\gostHOneNum{\label{gost-ref-sec-2}}{1 Проектирование базы PostgreSQL}"), "got: {tex}");
+    assert!(tex.contains(r"\gostHOneNum{\label{gost-ref-sec-1}}{1 Проектирование базы PostgreSQL}"), "got: {tex}");
 
     // p. 6.7.3: single Note normalized to "Примечание – Текст" (prose keeps \ttfamily for `authors`)
     assert!(tex.contains(r"Примечание – Таблица {\ttfamily authors} описана далее."));
