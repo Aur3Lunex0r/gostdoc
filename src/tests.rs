@@ -521,7 +521,7 @@ fn test_code_listing_single_spacing_no_ghost_lines_and_gost_captions() {
         "Реализация шифрования представлена в листинге @lst:enc (см. также листинг 1) и в приложении (листинг А.1).\n\n",
         ": Алгоритм RSA {#lst:enc}\n\n",
         "```python\n\n",
-        "\tdef encrypt(m, e, n):   \n",
+        "\tdef encrypt(m, e, n):   \n\n   \t  \n",
         "    return pow(m, e, n)   \n\n",
         "```\n\n",
         ":::appendix А (обязательное) Листинги программы {#app:code}\n\n",
@@ -546,7 +546,7 @@ fn test_code_listing_single_spacing_no_ghost_lines_and_gost_captions() {
     assert!(tex.contains("\\setstretch{1}%\n\\setlength{\\parindent}{0pt}%"));
     assert!(!tex.contains("\\end{Verbatim}\n\\endgroup\n\\vspace"));
 
-    // Leading/trailing blank lines, tabs, and trailing spaces inside code block must be cleaned
+    // ALL empty/whitespace-only lines (leading, interior, trailing), tabs, and trailing spaces inside code block must be removed
     assert!(
         tex.contains("]\n    def encrypt(m, e, n):\n    return pow(m, e, n)\n\\end{Verbatim}"),
         "got: {tex}"

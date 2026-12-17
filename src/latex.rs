@@ -43,12 +43,12 @@ pub fn escape_latex_text(s: &str) -> String {
 
 /// Normalizes code listing text for Verbatim: unifies newlines, expands tabs to 4 spaces,
 /// strips invisible BOM/zero-width chars and trailing spaces (preventing ghost wrap lines),
-/// and trims leading/trailing empty lines without touching interior blank lines.
+/// and removes all empty/whitespace-only lines regardless of whether they existed in source `.md`.
 fn normalize_code_block_text(raw: &str) -> String {
     let norm = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let mut lines: Vec<String> = norm
+    let lines: Vec<String> = norm
         .split('\n')
-        .map(|ln| {
+        .filter_map(|ln| {
             let mut expanded = String::with_capacity(ln.len());
             let mut col = 0usize;
             for ch in ln.chars() {
@@ -66,15 +66,14 @@ fn normalize_code_block_text(raw: &str) -> String {
                     col += 1;
                 }
             }
-            expanded.trim_end_matches(' ').to_string()
+            let cleaned = expanded.trim_end_matches(' ').to_string();
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(cleaned)
+            }
         })
         .collect();
-    while lines.first().is_some_and(|l| l.is_empty()) {
-        lines.remove(0);
-    }
-    while lines.last().is_some_and(|l| l.is_empty()) {
-        lines.pop();
-    }
     lines.join("\n")
 }
 
