@@ -271,14 +271,14 @@ fn check_where_line(line: &str, errors: &mut Vec<String>, reported: &mut HashSet
     if WHERE_COLON_RX.is_match(st) {
         if reported.insert("where:colon".to_string()) {
             errors.push(
-                "[WHERE] По ГОСТ 7.32–2017 (п. 6.7.2) после слова «где» в экспликации формулы двоеточие не ставится."
+                "[WHERE] По ГОСТ 7.32–2017 (п. 6.8.2) после слова «где» в экспликации формулы двоеточие не ставится."
                     .to_string(),
             );
         }
     } else if WHERE_CAP_RX.is_match(st) {
         if reported.insert("where:cap".to_string()) {
             errors.push(
-                "[WHERE] По ГОСТ 7.32–2017 (п. 6.7.2) экспликация формулы начинается со строчного слова «где» без абзацного отступа."
+                "[WHERE] По ГОСТ 7.32–2017 (п. 6.8.2) экспликация формулы начинается со строчного слова «где» без абзацного отступа."
                     .to_string(),
             );
         }

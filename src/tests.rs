@@ -544,7 +544,7 @@ fn test_code_listing_single_spacing_no_ghost_lines_and_gost_captions() {
     assert!(tex.contains(r"fontsize=\linespread{1}\fontsize{12pt}{14pt}\selectfont"));
     assert!(tex.contains(r"listparameters={\setlength{\topsep}{0pt}\setlength{\partopsep}{0pt}\setlength{\parsep}{0pt}\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}}"));
     assert!(tex.contains("\\setstretch{1}%\n\\setlength{\\parindent}{0pt}%"));
-    assert!(!tex.contains("\\end{Verbatim}\n\\endgroup\n\\vspace"));
+    assert!(tex.contains("\\end{Verbatim}\n\\endgroup\n\\vspace{0.3\\baselineskip}"));
 
     // ALL empty/whitespace-only lines (leading, interior, trailing), tabs, and trailing spaces inside code block must be removed
     assert!(
@@ -562,5 +562,44 @@ fn test_code_listing_single_spacing_no_ghost_lines_and_gost_captions() {
     let bad_md = "---\npreset: none\n---\n# ТЕСТ\nСмотри @lst:missing.\n";
     let bad_errs = lint_markdown_str(bad_md, Path::new("."));
     assert!(bad_errs.iter().any(|e| e.contains("@lst:missing")), "errs: {bad_errs:?}");
+}
+
+#[test]
+fn test_gost_prose_hyphenation_headings_spacing_and_identifiers() {
+    let md = concat!(
+        "---\npreset: none\n---\n",
+        "# ОСНОВНОЙ РАЗДЕЛ\n",
+        "Таблицы `Orders_books` и `db_admin`:\n\n",
+        "```sql\nSELECT 1;\n```\n\n",
+        ": Сводка {#tbl:sum}\n\n",
+        "| Таблица | Строк |\n",
+        "| --- | --- |\n",
+        "| authors | 10 |\n\n",
+        "### Подраздел третьего уровня\n",
+        "Текст после подзаголовка.\n\n",
+        "#### Заголовок четвертого уровня\n",
+        "Текст четвертого уровня.\n",
+    );
+    let tex = generate_latex_from_str(md, Path::new(".")).unwrap();
+
+    // Prose enables automatic hyphenation while headings keep hyphenpenalty=10000
+    assert!(tex.contains("\\hyphenpenalty=50\n\\exhyphenpenalty=50"));
+    assert!(tex.contains(r"\newcommand{\gostHThree}[2]"));
+    assert!(!tex.contains(r"\textit{#2}"), "H3 must be bold upright, not italic");
+    assert!(tex.contains(r"\hspace*{1.25cm}\textbf{#2}\par"));
+
+    // Long snake_case identifiers (>=12 chars) break cleanly after '_', short ones stay intact
+    assert!(tex.contains(r"Orders\_\allowbreak{}books"), "got: {tex}");
+    assert!(tex.contains(r"db\_admin"), "got: {tex}");
+    assert!(!tex.contains(r"db\_\allowbreak{}admin"), "got: {tex}");
+
+    // Uncaptioned code block gets clean vertical breathing space before and after without internal blank lines
+    assert!(tex.contains("\\par\\nopagebreak[4]\\vspace{0.35\\baselineskip}\\nopagebreak[4]"));
+    assert!(tex.contains("\\end{Verbatim}\n\\endgroup\n\\vspace{0.3\\baselineskip}"));
+
+    // Table spacing uses explicit 12pt LTpre/LTpost and uniform \normalsize caption
+    assert!(tex.contains(r"\setlength{\LTpre}{12pt}"));
+    assert!(tex.contains(r"\setlength{\LTpost}{12pt}"));
+    assert!(tex.contains(r"\normalsize\setstretch{1}\hyphenpenalty=10000\exhyphenpenalty=10000 Таблица 1 – Сводка"));
 }
 

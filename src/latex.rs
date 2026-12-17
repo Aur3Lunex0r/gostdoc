@@ -97,6 +97,14 @@ fn escape_latex_breakable_plain(s: &str) -> String {
                 let mut buf = [0u8; 4];
                 dst.push_str(&escape_latex_text(ch.encode_utf8(&mut buf)));
             }
+        } else if char_count >= 12 && tok.contains('_') {
+            for ch in tok.chars() {
+                let mut buf = [0u8; 4];
+                dst.push_str(&escape_latex_text(ch.encode_utf8(&mut buf)));
+                if ch == '_' {
+                    dst.push_str(r"\allowbreak{}");
+                }
+            }
         } else {
             dst.push_str(&escape_latex_text(tok));
         }
@@ -927,12 +935,12 @@ fn render_blocks(
                         .unwrap_or_default();
                     out.push_str(&format!(
                         "\\needspace{{4\\baselineskip}}\n\
-                         \\vspace{{0.35\\baselineskip}}\n\
-                         {{\\noindent\\setstretch{{1}}{lbl_anchor}\\fontsize{{14pt}}{{17pt}}\\selectfont {cap_tex}\\par}}\n\
-                         \\nopagebreak[4]%\n"
+                         \\vspace{{0.45\\baselineskip}}\n\
+                         {{\\noindent\\normalsize\\setstretch{{1}}\\hyphenpenalty=10000\\exhyphenpenalty=10000{lbl_anchor} {cap_tex}\\par}}\n\
+                         \\nopagebreak[4]\\vspace{{0.15\\baselineskip}}\\nopagebreak[4]%\n"
                     ));
                 } else {
-                    out.push_str("\\nopagebreak[4]\n");
+                    out.push_str("\\par\\nopagebreak[4]\\vspace{0.35\\baselineskip}\\nopagebreak[4]\n");
                 }
 
                 let verb_opts = "fontsize=\\linespread{1}\\fontsize{12pt}{14pt}\\selectfont,tabsize=4,breaklines=true,breakanywhere=true,breaksymbolleft={},breaksymbolright={},listparameters={\\setlength{\\topsep}{0pt}\\setlength{\\partopsep}{0pt}\\setlength{\\parsep}{0pt}\\setlength{\\itemsep}{0pt}\\setlength{\\parskip}{0pt}}";
@@ -954,7 +962,8 @@ fn render_blocks(
                     }
                     out.push_str(
                         "\\end{Verbatim}\n\
-                         \\endgroup\n\n",
+                         \\endgroup\n\
+                         \\vspace{0.3\\baselineskip}\n\n",
                     );
                 } else {
                     // Choose a collision-free Verbatim environment name via fvextra/fancyvrb
@@ -984,7 +993,8 @@ fn render_blocks(
                     }
                     out.push_str(&format!(
                         "\\end{{{env_name}}}\n\
-                         \\endgroup\n\n"
+                         \\endgroup\n\
+                         \\vspace{{0.3\\baselineskip}}\n\n"
                     ));
                 }
                 prev_was_bib_heading = false;
@@ -1035,15 +1045,15 @@ fn render_blocks(
                             let flow = render_breakable_math(expr);
                             let wrap_box = if let Some(num_str) = num {
                                 format!(
-                                    "\\par\\vspace{{0.3\\baselineskip}}\n\
+                                    "\\par\\vspace{{0.55\\baselineskip}}\n\
                                      {{\\noindent{lbl_phantom}\\begin{{minipage}}[b]{{\\dimexpr\\linewidth-2.4cm\\relax}}\\raggedright {flow}\\end{{minipage}}\\hfill({num_str})\\par}}\n\
-                                     \\vspace{{0.3\\baselineskip}}\n"
+                                     \\vspace{{0.55\\baselineskip}}\n"
                                 )
                             } else {
                                 format!(
-                                    "\\par\\vspace{{0.3\\baselineskip}}\n\
+                                    "\\par\\vspace{{0.55\\baselineskip}}\n\
                                      {{\\noindent\\raggedright {flow}\\par}}\n\
-                                     \\vspace{{0.3\\baselineskip}}\n"
+                                     \\vspace{{0.55\\baselineskip}}\n"
                                 )
                             };
                             let mut fit_eq = String::new();
@@ -1175,15 +1185,15 @@ fn render_blocks(
                     .unwrap_or_default();
 
                 out.push_str(&format!(
-                    "\\vspace{{0.35\\baselineskip}}\n\
+                    "\\nopagebreak[4]\\vspace{{0.55\\baselineskip}}\\nopagebreak[4]\n\
                      \\noindent\\begin{{minipage}}{{\\linewidth}}\n\
                      \\centering\\setstretch{{1}}{lbl_anchor}\n\
                      \\includegraphics[{img_opt}]{{\\detokenize{{{path_str}}}}}\\par\n\
                      {expl_tex}\
                      \\vspace{{0.35em}}\n\
-                     {{\\fontsize{{12pt}}{{14pt}}\\selectfont {cap_tex}\\par}}\n\
+                     {{\\normalsize\\setstretch{{1}}\\hyphenpenalty=10000\\exhyphenpenalty=10000 {cap_tex}\\par}}\n\
                      \\end{{minipage}}\\par\n\
-                     \\vspace{{0.35\\baselineskip}}\n\n"
+                     \\vspace{{0.55\\baselineskip}}\n\n"
                 ));
                 prev_was_bib_heading = false;
             }
@@ -1266,10 +1276,10 @@ fn render_blocks(
                     (
                         String::new(),
                         format!(
-                            "\\multicolumn{{{ncols}}}{{@{{}}>{{\\raggedright\\arraybackslash}}p{{\\linewidth}}@{{}}}}{{{lbl_anchor}\\fontsize{{14pt}}{{16pt}}\\selectfont\\hyphenpenalty=10000 {cap_tex}}}\\\\[4pt]\n\\hline\n"
+                            "\\multicolumn{{{ncols}}}{{@{{}}>{{\\raggedright\\arraybackslash}}p{{\\linewidth}}@{{}}}}{{{lbl_anchor}\\normalsize\\setstretch{{1}}\\hyphenpenalty=10000\\exhyphenpenalty=10000 {cap_tex}}}\\\\[5pt]\n\\hline\n"
                         ),
                         format!(
-                            "\\multicolumn{{{ncols}}}{{@{{}}>{{\\raggedright\\arraybackslash}}p{{\\linewidth}}@{{}}}}{{\\fontsize{{14pt}}{{16pt}}\\selectfont\\hyphenpenalty=10000 {cont_tex}}}\\\\[4pt]\n\\hline\n"
+                            "\\multicolumn{{{ncols}}}{{@{{}}>{{\\raggedright\\arraybackslash}}p{{\\linewidth}}@{{}}}}{{\\normalsize\\setstretch{{1}}\\hyphenpenalty=10000\\exhyphenpenalty=10000 {cont_tex}}}\\\\[5pt]\n\\hline\n"
                         ),
                     )
                 } else {
@@ -1289,8 +1299,8 @@ fn render_blocks(
                      \\hyphenpenalty=50\\exhyphenpenalty=50\n\
                      \\setlength{{\\tabcolsep}}{{{tabcolsep_pt:.1}pt}}\n\
                      \\renewcommand{{\\arraystretch}}{{1.2}}\n\
-                     \\setlength{{\\LTpre}}{{0.35\\baselineskip}}\n\
-                     \\setlength{{\\LTpost}}{{0.35\\baselineskip}}\n\
+                     \\setlength{{\\LTpre}}{{12pt}}\n\
+                     \\setlength{{\\LTpost}}{{12pt}}\n\
                      {pre_table_anchor}\
                      \\begin{{longtable}}{{{col_specs}}}\n\
                      {first_cap_row}\
@@ -1373,8 +1383,8 @@ fn render_blocks(
                     "\\clearpage\n\
                      \\phantomsection{lbl_cmd}\n\
                      \\addcontentsline{{toc}}{{section}}{{{toc_text}}}\n\
-                     {{\\centering\\setstretch{{1}} {}\\par}}\n\
-                     \\nopagebreak[4]\n\n",
+                     {{\\centering\\normalsize\\setstretch{{1}}\\hyphenpenalty=10000\\exhyphenpenalty=10000 {}\\par}}\n\
+                     \\nopagebreak[4]\\vspace{{0.6\\baselineskip}}\\nopagebreak[4]\n\n",
                     vis_lines.join("\\\\\n")
                 ));
 
@@ -1593,21 +1603,20 @@ pub fn render_document(
   \def\lg{\operatorname{lg}}%
 }
 
-% GOST 7.32 spacing, indentation & no hyphenation in prose
+% GOST 7.32 spacing, indentation & automatic hyphenation in justified prose
 \onehalfspacing
 \setlength{\parindent}{1.25cm}
 \setlength{\parskip}{0pt}
-\hyphenpenalty=10000
-\exhyphenpenalty=10000
-\emergencystretch=3em
-\sloppy
+\hyphenpenalty=50
+\exhyphenpenalty=50
+\emergencystretch=1.5em
 
-% Pagination: Arabic bottom-center 14pt, no dots
+% Pagination: Arabic bottom-center, no dots
 \pagestyle{fancy}
 \fancyhf{}
 \renewcommand{\headrulewidth}{0pt}
 \renewcommand{\footrulewidth}{0pt}
-\fancyfoot[C]{\fontsize{14pt}{14pt}\selectfont\thepage}
+\fancyfoot[C]{\normalsize\thepage}
 \setlength{\footskip}{12mm}
 
 % Footnotes: 5cm left separator, 1.25cm indent, 10pt
@@ -1615,18 +1624,18 @@ pub fn render_document(
 \renewcommand{\footnoterule}{\kern-3pt\hrule width 5cm height 0.5pt\kern 2.5pt}
 \renewcommand{\footnotesize}{\fontsize{10pt}{12pt}\selectfont}
 
-% Table of contents styling (GOST: centered bold СОДЕРЖАНИЕ, dotted leaders, 14pt regular black)
+% Table of contents styling (GOST: centered bold СОДЕРЖАНИЕ, dotted leaders, uniform body size)
 \setcounter{tocdepth}{3}
 \renewcommand{\cftsecleader}{\cftdotfill{\cftdotsep}}
 \renewcommand{\cftsubsecleader}{\cftdotfill{\cftdotsep}}
 \renewcommand{\cftsubsubsecleader}{\cftdotfill{\cftdotsep}}
 \renewcommand{\cftdotsep}{1.5}
-\renewcommand{\cftsecfont}{\normalfont\fontsize{14pt}{17pt}\selectfont}
-\renewcommand{\cftsecpagefont}{\normalfont\fontsize{14pt}{17pt}\selectfont}
-\renewcommand{\cftsubsecfont}{\normalfont\fontsize{14pt}{17pt}\selectfont}
-\renewcommand{\cftsubsecpagefont}{\normalfont\fontsize{14pt}{17pt}\selectfont}
-\renewcommand{\cftsubsubsecfont}{\normalfont\fontsize{14pt}{17pt}\selectfont}
-\renewcommand{\cftsubsubsecpagefont}{\normalfont\fontsize{14pt}{17pt}\selectfont}
+\renewcommand{\cftsecfont}{\normalfont\normalsize}
+\renewcommand{\cftsecpagefont}{\normalfont\normalsize}
+\renewcommand{\cftsubsecfont}{\normalfont\normalsize}
+\renewcommand{\cftsubsecpagefont}{\normalfont\normalsize}
+\renewcommand{\cftsubsubsecfont}{\normalfont\normalsize}
+\renewcommand{\cftsubsubsecpagefont}{\normalfont\normalsize}
 \setlength{\cftbeforesecskip}{3pt}
 \setlength{\cftbeforesubsecskip}{2pt}
 \setlength{\cftbeforesubsubsecskip}{2pt}
@@ -1636,55 +1645,56 @@ pub fn render_document(
 
 \makeatletter
 \newcommand{\gostToc}{%
-  {\centering\textbf{СОДЕРЖАНИЕ}\par}\vspace{0.15\baselineskip}%
-  {\setstretch{1}\@starttoc{toc}}%
+  {\centering\normalsize\setstretch{1}\hyphenpenalty=10000\exhyphenpenalty=10000\textbf{СОДЕРЖАНИЕ}\par}%
+  \nopagebreak[4]\vspace{0.6\baselineskip}\nopagebreak[4]%
+  {\setstretch{1}\hyphenpenalty=10000\exhyphenpenalty=10000\@starttoc{toc}}%
 }
 \makeatother
 
-% GOST Headings 1-4 (sticky via needspace + \nopagebreak; #1 is \label{...})
+% GOST Headings 1-4 (GOST 7.32-2017 p. 6.2: bold, no hyphenation, no trailing dot)
 \newcommand{\gostHOneStruct}[2]{%
   \clearpage
   \phantomsection#1%
   \addcontentsline{toc}{section}{#2}%
-  {\centering\setstretch{1}\textbf{#2}\par}%
-  \nopagebreak[4]%
+  {\centering\normalsize\setstretch{1}\hyphenpenalty=10000\exhyphenpenalty=10000\textbf{#2}\par}%
+  \nopagebreak[4]\vspace{0.6\baselineskip}\nopagebreak[4]%
 }
 \newcommand{\gostHOneNum}[2]{%
   \clearpage
   \phantomsection#1%
   \addcontentsline{toc}{section}{#2}%
-  {\raggedright\setstretch{1}\hspace*{1.25cm}\textbf{#2}\par}%
-  \nopagebreak[4]%
+  {\raggedright\normalsize\setstretch{1}\hyphenpenalty=10000\exhyphenpenalty=10000\hspace*{1.25cm}\textbf{#2}\par}%
+  \nopagebreak[4]\vspace{0.6\baselineskip}\nopagebreak[4]%
 }
 \newcommand{\gostHTwo}[2]{%
   \needspace{4\baselineskip}%
-  \vspace{0.3\baselineskip}%
+  \vspace{0.8\baselineskip}%
   \phantomsection#1%
   \addcontentsline{toc}{subsection}{#2}%
-  {\raggedright\setstretch{1}\hspace*{1.25cm}\textbf{#2}\par}%
-  \nopagebreak[4]%
+  {\raggedright\normalsize\setstretch{1}\hyphenpenalty=10000\exhyphenpenalty=10000\hspace*{1.25cm}\textbf{#2}\par}%
+  \nopagebreak[4]\vspace{0.4\baselineskip}\nopagebreak[4]%
 }
 \newcommand{\gostHThree}[2]{%
   \needspace{4\baselineskip}%
-  \vspace{0.2\baselineskip}%
+  \vspace{0.6\baselineskip}%
   \phantomsection#1%
   \addcontentsline{toc}{subsubsection}{#2}%
-  {\raggedright\setstretch{1}\hspace*{1.25cm}\textit{#2}\par}%
-  \nopagebreak[4]%
+  {\raggedright\normalsize\setstretch{1}\hyphenpenalty=10000\exhyphenpenalty=10000\hspace*{1.25cm}\textbf{#2}\par}%
+  \nopagebreak[4]\vspace{0.3\baselineskip}\nopagebreak[4]%
 }
 \newcommand{\gostHFour}[2]{%
   \needspace{3\baselineskip}%
-  \vspace{0.15\baselineskip}%
+  \vspace{0.5\baselineskip}%
   \phantomsection#1%
-  {\raggedright\setstretch{1}\hspace*{1.25cm}#2\par}%
-  \nopagebreak[4]%
+  {\raggedright\normalsize\setstretch{1}\hyphenpenalty=10000\exhyphenpenalty=10000\hspace*{1.25cm}\textbf{#2}\par}%
+  \nopagebreak[4]\vspace{0.25\baselineskip}\nopagebreak[4]%
 }
 
-% Equation spacing (avoid extra blank-line gaps above and below display formulas)
-\setlength{\abovedisplayskip}{0.35\baselineskip}
-\setlength{\belowdisplayskip}{0.35\baselineskip}
-\setlength{\abovedisplayshortskip}{0.2\baselineskip}
-\setlength{\belowdisplayshortskip}{0.2\baselineskip}
+% Equation spacing (GOST 7.32-2017 p. 6.8.1: free space above and below display formulas)
+\setlength{\abovedisplayskip}{0.65\baselineskip}
+\setlength{\belowdisplayskip}{0.65\baselineskip}
+\setlength{\abovedisplayshortskip}{0.45\baselineskip}
+\setlength{\belowdisplayshortskip}{0.45\baselineskip}
 
 \begin{document}
 "#;
