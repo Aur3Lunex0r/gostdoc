@@ -544,6 +544,7 @@ fn test_code_listing_single_spacing_no_ghost_lines_and_gost_captions() {
     assert!(tex.contains(r"fontsize=\linespread{1}\fontsize{12pt}{14pt}\selectfont"));
     assert!(tex.contains(r"listparameters={\setlength{\topsep}{0pt}\setlength{\partopsep}{0pt}\setlength{\parsep}{0pt}\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}}"));
     assert!(tex.contains("\\setstretch{1}%\n\\setlength{\\parindent}{0pt}%"));
+    assert!(!tex.contains("\\end{Verbatim}\n\\endgroup\n\\vspace"));
 
     // Leading/trailing blank lines, tabs, and trailing spaces inside code block must be cleaned
     assert!(

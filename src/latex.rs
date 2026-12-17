@@ -933,7 +933,7 @@ fn render_blocks(
                          \\nopagebreak[4]%\n"
                     ));
                 } else {
-                    out.push_str("\\vspace{0.25\\baselineskip}\\nopagebreak[4]\n");
+                    out.push_str("\\nopagebreak[4]\n");
                 }
 
                 let verb_opts = "fontsize=\\linespread{1}\\fontsize{12pt}{14pt}\\selectfont,tabsize=4,breaklines=true,breakanywhere=true,breaksymbolleft={},breaksymbolright={},listparameters={\\setlength{\\topsep}{0pt}\\setlength{\\partopsep}{0pt}\\setlength{\\parsep}{0pt}\\setlength{\\itemsep}{0pt}\\setlength{\\parskip}{0pt}}";
@@ -955,8 +955,7 @@ fn render_blocks(
                     }
                     out.push_str(
                         "\\end{Verbatim}\n\
-                         \\endgroup\n\
-                         \\vspace{0.25\\baselineskip}\n\n",
+                         \\endgroup\n\n",
                     );
                 } else {
                     // Choose a collision-free Verbatim environment name via fvextra/fancyvrb
@@ -986,8 +985,7 @@ fn render_blocks(
                     }
                     out.push_str(&format!(
                         "\\end{{{env_name}}}\n\
-                         \\endgroup\n\
-                         \\vspace{{0.25\\baselineskip}}\n\n"
+                         \\endgroup\n\n"
                     ));
                 }
                 prev_was_bib_heading = false;
