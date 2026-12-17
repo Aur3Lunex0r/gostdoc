@@ -137,7 +137,10 @@ static LST_CAP_ATTR_RX: Lazy<Regex> =
 static TBL_SEP_LINE_RX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^\|?[\s:|\-]+\|[\s:|\-]*$").unwrap());
 static LIST_ITEM_RX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)^(?:([-*–])\s+|(\d+[.)]|[а-яёa-z]\))\s+)(.+)$").unwrap()
+    Regex::new(r"(?i)^(?:([-*+–])\s+|(\d+[.)]|[а-яёa-z]\))\s+)(.+)$").unwrap()
+});
+static NOTE_PARA_RX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)^Примечание\s*(?:[:\-–—]|\s+[-–—])\s*(.+)$").unwrap()
 });
 
 fn parse_code_attrs(attrs: &str) -> (Option<String>, Option<String>) {
@@ -338,7 +341,7 @@ pub fn parse_blocks(body: &str) -> Vec<Block> {
                 "appendix" => {
                     let (letter, status, title, id) = if let Some(mc) = APP_ARG_RX.captures(&arg) {
                         (
-                            mc[1].to_string(),
+                            mc[1].to_uppercase(),
                             mc.get(2).map(|m| m.as_str().trim().to_string()).unwrap_or_default(),
                             mc.get(3).map(|m| m.as_str().trim().to_string()).unwrap_or_default(),
                             mc.get(4).map(|m| m.as_str().to_string()),
@@ -590,7 +593,13 @@ pub fn parse_blocks(body: &str) -> Vec<Block> {
                 let marker = if caps.get(1).is_some() {
                     "–".to_string()
                 } else {
-                    caps[2].to_string()
+                    let raw_m = &caps[2];
+                    if let Some(num_stem) = raw_m.strip_suffix('.') {
+                        // GOST 7.32-2017 p. 6.4.6: numeric list markers use ')' (1), 2), ...) instead of '.'
+                        format!("{num_stem})")
+                    } else {
+                        raw_m.to_string()
+                    }
                 };
                 items.push(ListItem {
                     marker,
@@ -603,14 +612,29 @@ pub fn parse_blocks(body: &str) -> Vec<Block> {
             continue;
         }
 
+        // Normalize single GOST note: "Примечание: текст" / "Примечание - текст" -> "Примечание – Текст" (p. 6.7.3)
+        let para_text = if let Some(nc) = NOTE_PARA_RX.captures(st) {
+            let body = nc[1].trim();
+            let mut chs = body.chars();
+            let cap_body = match chs.next() {
+                None => String::new(),
+                Some(c) if c.is_alphabetic() => c.to_uppercase().collect::<String>() + chs.as_str(),
+                Some(c) => format!("{c}{}", chs.as_str()),
+            };
+            format!("Примечание – {cap_body}")
+        } else {
+            st.to_string()
+        };
+
         // Plain paragraph (or `где ...` and its semicolon continuation)
         let prev_is_where_cont = matches!(
             blocks.last(),
             Some(Block::Para { text, is_where: true }) if text.trim_end().ends_with(';')
         );
-        let is_where = st.starts_with("где ") || st.starts_with("где\u{00A0}") || prev_is_where_cont;
+        let is_where =
+            para_text.starts_with("где ") || para_text.starts_with("где\u{00A0}") || prev_is_where_cont;
         blocks.push(Block::Para {
-            text: st.to_string(),
+            text: para_text,
             is_where,
         });
         i += 1;

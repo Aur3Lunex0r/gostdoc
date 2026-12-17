@@ -465,9 +465,9 @@ fn test_latex_no_hypertarget_unicode_math_and_table_polish() {
     // Paragraph attached directly to equation without blank line (no phantom empty line above equation)
     assert!(tex.contains(":\\nopagebreak[4]%\n\\sbox{\\gostEqBox}"));
 
-    // Table uses m{...} header cells and GOST \endfoot / \hline\endlastfoot
+    // Table uses m{...} header cells and GOST \hline\endfoot / \hline\endlastfoot
     assert!(tex.contains(r">\centering\arraybackslash}m{\dimexpr") || tex.contains(r"{\centering\arraybackslash}m{\dimexpr"));
-    assert!(tex.contains("\\endfoot\n\\hline\n\\endlastfoot\n"));
+    assert!(tex.contains("\\hline\n\\endfoot\n\\hline\n\\endlastfoot\n"));
     // CVE preserved intact in table
     assert!(tex.contains("CVE-2026-63030"));
 }
@@ -602,4 +602,74 @@ fn test_gost_prose_hyphenation_headings_spacing_and_identifiers() {
     assert!(tex.contains(r"\setlength{\LTpost}{12pt}"));
     assert!(tex.contains(r"\normalsize\setstretch{1}\hyphenpenalty=10000\exhyphenpenalty=10000 Таблица 1 – Сводка"));
 }
+
+#[test]
+fn test_gost_732_2017_automated_compliance() {
+    let dir = std::env::temp_dir().join(format!("gostdoc-test-gost-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let img_path = dir.join("authors.png");
+    // Minimal 1x1 PNG header so get_image_size_cm & find_obsidian_image succeed
+    let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x64\x00\x00\x00\x32\x08\x02\x00\x00\x00";
+    std::fs::write(&img_path, png_bytes).unwrap();
+
+    let md = concat!(
+        "---\npreset: none\n---\n",
+        "# Определения, обозначения и сокращения\n",
+        "Термины.\n\n",
+        "# Проектирование базы `PostgreSQL`\n",
+        "Примечание: таблица `authors` описана далее.\n\n",
+        "Этапы:\n",
+        "1. первый шаг;\n",
+        "2. второй шаг.\n\n",
+        ": сводная таблица по `authors`. {#tbl:t1}\n\n",
+        "| имя поля. | Кол-во, шт. |\n",
+        "| --- | --- |\n",
+        "| `author_id` | 5 |\n\n",
+        "![наполнение таблицы `authors`.](authors.png){#fig:f1 explication=\"1 – идентификатор `id`; 2 – имя\"}\n\n",
+        ":::appendix а (Обязательное) листинг модуля `seed.sql`. {#app:sql}\n",
+        "```sql\nSELECT 1;\n```\n",
+        ":::\n",
+    );
+
+    let tex = generate_latex_from_str(md, &dir).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // p. 5.6.2 & 6.2.1: combined structural element -> centered ALL CAPS
+    assert!(tex.contains(r"\gostHOneStruct{\label{gost-ref-sec-1}}{ОПРЕДЕЛЕНИЯ, ОБОЗНАЧЕНИЯ И СОКРАЩЕНИЯ}"), "got: {tex}");
+
+    // p. 6.2.3 & 6.1.1: numbered H1 -> sentence case with uniform bold Times New Roman (no ALL CAPS, no \ttfamily)
+    assert!(tex.contains(r"\gostHOneNum{\label{gost-ref-sec-2}}{1 Проектирование базы PostgreSQL}"), "got: {tex}");
+
+    // p. 6.7.3: single Note normalized to "Примечание – Текст" (prose keeps \ttfamily for `authors`)
+    assert!(tex.contains(r"Примечание – Таблица {\ttfamily authors} описана далее."));
+
+    // p. 6.4.6: Markdown `1.` list items converted to GOST `1)`
+    assert!(tex.contains(r"1)\hspace{0.25em}первый шаг;"), "got: {tex}");
+    assert!(tex.contains(r"2)\hspace{0.25em}второй шаг."), "got: {tex}");
+
+    // p. 6.1.1, 6.6.3, 6.6.5: table caption capitalized, dot stripped, no \ttfamily; headers capitalized & dot stripped except шт.; split border present
+    assert!(tex.contains("Таблица 1 – Сводная таблица по authors"), "got: {tex}");
+    assert!(tex.contains("{Имя поля}"));
+    assert!(tex.contains("{Кол-во, шт.}"));
+    assert!(tex.contains("\\hline\n\\endfoot\n\\hline\n\\endlastfoot\n"));
+
+    // p. 6.1.1, 6.5.7, 6.5.8: figure caption & explication uniform \normalsize Times New Roman without \ttfamily or trailing dot
+    assert!(tex.contains("Рисунок 1 – Наполнение таблицы authors"), "got: {tex}");
+    assert!(tex.contains(r"{\normalsize\setstretch{1} 1 – идентификатор id; 2 – имя\par}"));
+
+    // p. 6.8.1: 1 free line spacing around display formulas
+    assert!(tex.contains(r"\setlength{\abovedisplayskip}{1\baselineskip}"));
+    assert!(tex.contains(r"\setlength{\belowdisplayskip}{1\baselineskip}"));
+
+    // p. 6.17.3: appendix letter uppercase, status lowercase, title sentence case without dot or \ttfamily
+    assert!(tex.contains(r"\textbf{ПРИЛОЖЕНИЕ А}"));
+    assert!(tex.contains("(обязательное)"));
+    assert!(tex.contains(r"\textbf{Листинг модуля seed.sql}"));
+
+    // p. 6.17.4: Latin forbidden letters I and O must be caught by linter
+    let bad_app = "---\npreset: none\n---\n# ВВЕДЕНИЕ\nТекст.\n\n:::appendix I Запрещенная латинская буква\nТекст\n:::\n";
+    let errs = lint_markdown_str(bad_app, Path::new("."));
+    assert!(errs.iter().any(|e| e.contains("латинские I, O")), "errs: {errs:?}");
+}
+
 

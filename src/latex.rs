@@ -192,6 +192,61 @@ fn cap_first(s: &str) -> String {
     }
 }
 
+/// Capitalizes the first alphabetic character if it sits in plain prose (or inside `**`/`*`),
+/// without altering identifier casing inside leading inline code `` `...` `` or math `$...$`.
+fn cap_first_outside_code(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with('`') || trimmed.starts_with('$') {
+        return trimmed.to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len() + 4);
+    let mut done = false;
+    for ch in trimmed.chars() {
+        if !done && matches!(ch, '*' | '«' | '"' | '\u{201C}' | '\u{201E}' | '(' | '[') {
+            out.push(ch);
+            continue;
+        }
+        if !done && ch.is_alphabetic() {
+            for uc in ch.to_uppercase() {
+                out.push(uc);
+            }
+            done = true;
+        } else {
+            out.push(ch);
+            done = true;
+        }
+    }
+    out
+}
+
+/// Normalizes a GOST caption (Figure, Table, Listing, Appendix title):
+/// strips trailing dots (preserving `...`), trims whitespace, and capitalizes the first letter.
+fn normalize_caption_text(raw: &str) -> String {
+    let t = raw.trim();
+    let stripped = if t.ends_with("...") {
+        t
+    } else {
+        t.trim_end_matches('.')
+    };
+    cap_first_outside_code(stripped)
+}
+
+/// Normalizes a GOST table column header cell (p. 6.6.5):
+/// starts with an uppercase letter and omits trailing dots (except standard Russian abbreviations).
+fn normalize_table_header_cell(raw: &str) -> String {
+    let t = raw.trim();
+    let lower = t.to_lowercase();
+    let keep_dot = lower.ends_with("...")
+        || ["шт.", "экз.", "чел.", "руб.", "г.", "см.", "мм.", "т.д.", "д.р.", "пр."]
+            .iter()
+            .any(|abbr| lower.ends_with(abbr));
+    let cleaned = if keep_dot { t } else { t.trim_end_matches('.') };
+    cap_first_outside_code(cleaned)
+}
+
 static BARE_URL_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"https?://[^\s<>]+").unwrap());
 
 static EQ_EXPL_PAREN_RX: Lazy<Regex> = Lazy::new(|| {
@@ -588,6 +643,28 @@ pub fn render_inline(
     link_urls: bool,
     bind_preps: bool,
 ) -> String {
+    render_inline_opts(
+        raw_text,
+        refs,
+        do_polish,
+        auto_link,
+        link_urls,
+        bind_preps,
+        true,
+        true,
+    )
+}
+
+fn render_inline_opts(
+    raw_text: &str,
+    refs: Option<&RefRegistry>,
+    do_polish: bool,
+    auto_link: bool,
+    link_urls: bool,
+    bind_preps: bool,
+    allow_mono: bool,
+    allow_emphasis: bool,
+) -> String {
     let text = if do_polish {
         normalize_quotes_across_inline(raw_text)
     } else {
@@ -611,23 +688,40 @@ pub fn render_inline(
         let tok = m.as_str();
         if tok.starts_with("``") && tok.ends_with("``") && tok.len() >= 4 {
             let inner = escape_latex_breakable(tok[2..tok.len() - 2].trim());
-            parts.push_str(&format!(r"{{\ttfamily {inner}}}"));
+            if allow_mono {
+                parts.push_str(&format!(r"{{\ttfamily {inner}}}"));
+            } else {
+                parts.push_str(&inner);
+            }
         } else if tok.starts_with('`') && tok.ends_with('`') && tok.len() >= 2 {
             let inner = escape_latex_breakable(&tok[1..tok.len() - 1]);
-            parts.push_str(&format!(r"{{\ttfamily {inner}}}"));
+            if allow_mono {
+                parts.push_str(&format!(r"{{\ttfamily {inner}}}"));
+            } else {
+                parts.push_str(&inner);
+            }
         } else if tok.starts_with('$') && tok.ends_with('$') && tok.len() >= 2 {
             parts.push_str(&render_breakable_math(&tok[1..tok.len() - 1]));
         } else if tok.starts_with("[^") && tok.ends_with(']') {
             let fn_id = &tok[2..tok.len() - 1];
             if let Some(fn_text) = refs.and_then(|r| r.footnotes.get(fn_id)) {
-                let body = render_inline(fn_text, refs, do_polish, false, true, false);
+                let body = render_inline_opts(fn_text, refs, do_polish, false, true, false, true, true);
                 parts.push_str(&format!(r"\footnote{{{body}}}"));
             } else {
                 parts.push_str(&escape_latex_text(tok));
             }
         } else if tok.starts_with('[') {
             if let Some(caps) = MD_LINK_FULL_RX.captures(tok) {
-                let lbl = render_inline(&caps[1], None, do_polish, false, false, bind_preps);
+                let lbl = render_inline_opts(
+                    &caps[1],
+                    None,
+                    do_polish,
+                    false,
+                    false,
+                    bind_preps,
+                    allow_mono,
+                    allow_emphasis,
+                );
                 let raw_url = &caps[2];
                 if is_safe_href_url(raw_url) {
                     let url = escape_href_url(raw_url);
@@ -639,25 +733,37 @@ pub fn render_inline(
                 parts.push_str(&escape_latex_text(tok));
             }
         } else if tok.starts_with("**") && tok.ends_with("**") && tok.len() >= 4 {
-            let inner = render_inline(
+            let inner = render_inline_opts(
                 &tok[2..tok.len() - 2],
                 refs,
                 do_polish,
                 auto_link,
                 link_urls,
                 bind_preps,
+                allow_mono,
+                allow_emphasis,
             );
-            parts.push_str(&format!(r"\textbf{{{inner}}}"));
+            if allow_emphasis {
+                parts.push_str(&format!(r"\textbf{{{inner}}}"));
+            } else {
+                parts.push_str(&inner);
+            }
         } else if tok.starts_with('*') && tok.ends_with('*') && tok.len() >= 2 {
-            let inner = render_inline(
+            let inner = render_inline_opts(
                 &tok[1..tok.len() - 1],
                 refs,
                 do_polish,
                 auto_link,
                 link_urls,
                 bind_preps,
+                allow_mono,
+                allow_emphasis,
             );
-            parts.push_str(&format!(r"\textit{{{inner}}}"));
+            if allow_emphasis {
+                parts.push_str(&format!(r"\textit{{{inner}}}"));
+            } else {
+                parts.push_str(&inner);
+            }
         } else {
             parts.push_str(&escape_latex_text(tok));
         }
@@ -690,7 +796,22 @@ fn render_heading_upper(title: &str, refs: &RefRegistry) -> String {
     if pos < title.len() {
         uppered.push_str(&title[pos..].to_uppercase());
     }
-    render_inline(&uppered, Some(refs), true, false, false, true)
+    render_inline_opts(&uppered, Some(refs), true, false, false, true, false, false)
+}
+
+static LEADING_H_NUM_RX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^((?:[А-ЯЁA-Z]\.)?\d+(?:\.\d+)*\s+)(.+)$").unwrap());
+
+/// Renders a numbered section/subsection heading (GOST 7.32-2017 p. 6.2.3):
+/// sentence case (first letter after leading number capitalized) in uniform Times New Roman bold.
+fn render_heading_sentence(title: &str, refs: &RefRegistry) -> String {
+    let trimmed = title.trim();
+    let normalized = if let Some(caps) = LEADING_H_NUM_RX.captures(trimmed) {
+        format!("{}{}", &caps[1], cap_first_outside_code(&caps[2]))
+    } else {
+        cap_first_outside_code(trimmed)
+    };
+    render_inline_opts(&normalized, Some(refs), true, false, false, true, false, false)
 }
 
 static VIS_MATH_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"\$[^$\n]+\$").unwrap());
@@ -830,28 +951,29 @@ fn render_blocks(
                     .unwrap_or_default();
                 match level {
                     1 => {
-                        let body = render_heading_upper(title, refs);
                         let is_num = NUMBERED_H1_RX.is_match(title.trim()) && !is_structural_h1(title);
                         prev_was_bib_heading =
                             title.to_uppercase().contains("СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ");
                         if is_num {
+                            let body = render_heading_sentence(title, refs);
                             out.push_str(&format!("\\gostHOneNum{{{lbl_cmd}}}{{{body}}}\n\n"));
                         } else {
+                            let body = render_heading_upper(title, refs);
                             out.push_str(&format!("\\gostHOneStruct{{{lbl_cmd}}}{{{body}}}\n\n"));
                         }
                     }
                     2 => {
-                        let body = render_inline(title, Some(refs), true, false, false, true);
+                        let body = render_heading_sentence(title, refs);
                         out.push_str(&format!("\\gostHTwo{{{lbl_cmd}}}{{{body}}}\n\n"));
                         prev_was_bib_heading = false;
                     }
                     3 => {
-                        let body = render_inline(title, Some(refs), true, false, false, true);
+                        let body = render_heading_sentence(title, refs);
                         out.push_str(&format!("\\gostHThree{{{lbl_cmd}}}{{{body}}}\n\n"));
                         prev_was_bib_heading = false;
                     }
                     _ => {
-                        let body = render_inline(title, Some(refs), true, false, false, true);
+                        let body = render_heading_sentence(title, refs);
                         out.push_str(&format!("\\gostHFour{{{lbl_cmd}}}{{{body}}}\n\n"));
                         prev_was_bib_heading = false;
                     }
@@ -923,12 +1045,16 @@ fn render_blocks(
                 let clean_text = normalize_code_block_text(text);
                 if caption.is_some() || num.is_some() {
                     let l_num = num.as_deref().unwrap_or("1");
-                    let full_cap = match caption.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                    {
+                    let clean_cap = caption
+                        .as_deref()
+                        .map(normalize_caption_text)
+                        .filter(|s| !s.is_empty());
+                    let full_cap = match clean_cap {
                         Some(c) => format!("Листинг {l_num} – {c}"),
                         None => format!("Листинг {l_num}"),
                     };
-                    let cap_tex = render_inline(&full_cap, Some(refs), true, false, false, true);
+                    let cap_tex =
+                        render_inline_opts(&full_cap, Some(refs), true, false, false, true, false, false);
                     let lbl_anchor = label
                         .as_ref()
                         .map(|l| format!("\\phantomsection\\label{{{l}}}"))
@@ -1045,15 +1171,15 @@ fn render_blocks(
                             let flow = render_breakable_math(expr);
                             let wrap_box = if let Some(num_str) = num {
                                 format!(
-                                    "\\par\\vspace{{0.55\\baselineskip}}\n\
+                                    "\\par\\vspace{{0.85\\baselineskip}}\n\
                                      {{\\noindent{lbl_phantom}\\begin{{minipage}}[b]{{\\dimexpr\\linewidth-2.4cm\\relax}}\\raggedright {flow}\\end{{minipage}}\\hfill({num_str})\\par}}\n\
-                                     \\vspace{{0.55\\baselineskip}}\n"
+                                     \\vspace{{0.85\\baselineskip}}\n"
                                 )
                             } else {
                                 format!(
-                                    "\\par\\vspace{{0.55\\baselineskip}}\n\
+                                    "\\par\\vspace{{0.85\\baselineskip}}\n\
                                      {{\\noindent\\raggedright {flow}\\par}}\n\
-                                     \\vspace{{0.55\\baselineskip}}\n"
+                                     \\vspace{{0.85\\baselineskip}}\n"
                                 )
                             };
                             let mut fit_eq = String::new();
@@ -1159,15 +1285,18 @@ fn render_blocks(
                 };
 
                 let fig_num = num.as_deref().unwrap_or("1");
-                let cap_text = if caption.is_empty() {
+                let clean_cap = normalize_caption_text(caption);
+                let cap_text = if clean_cap.is_empty() {
                     format!("Рисунок {fig_num}")
                 } else {
-                    format!("Рисунок {fig_num} – {caption}")
+                    format!("Рисунок {fig_num} – {clean_cap}")
                 };
-                let cap_tex = render_inline(&cap_text, Some(refs), true, false, false, true);
+                let cap_tex =
+                    render_inline_opts(&cap_text, Some(refs), true, false, false, true, false, false);
                 let expl_tex = explication.as_ref().map(|e| {
-                    let rendered = render_inline(e, Some(refs), true, false, false, true);
-                    format!("\\vspace{{0.25em}}\n{{\\fontsize{{12pt}}{{14pt}}\\selectfont {rendered}\\par}}\n")
+                    let rendered =
+                        render_inline_opts(e.trim(), Some(refs), true, false, false, true, false, false);
+                    format!("\\vspace{{0.25em}}\n{{\\normalsize\\setstretch{{1}} {rendered}\\par}}\n")
                 }).unwrap_or_default();
 
                 let path_str = img_path.to_string_lossy().replace('\\', "/");
@@ -1240,7 +1369,17 @@ fn render_blocks(
                     .iter()
                     .enumerate()
                     .map(|(j, c)| {
-                        let rendered = render_inline(c, Some(refs), true, true, true, false);
+                        let norm_hdr = normalize_table_header_cell(c);
+                        let rendered = render_inline_opts(
+                            &norm_hdr,
+                            Some(refs),
+                            true,
+                            true,
+                            true,
+                            false,
+                            false,
+                            false,
+                        );
                         let left_bar = if j == 0 { "|" } else { "" };
                         let w = weights[j];
                         format!(
@@ -1259,16 +1398,28 @@ fn render_blocks(
 
                 let (pre_table_anchor, first_cap_row, cont_cap_row) = if let Some(cap) = caption {
                     let t_num = num.as_deref().unwrap_or("1");
-                    let full_cap = if cap.is_empty() {
+                    let clean_cap = normalize_caption_text(cap);
+                    let full_cap = if clean_cap.is_empty() {
                         format!("Таблица {t_num}")
                     } else {
-                        format!("Таблица {t_num} – {cap}")
+                        format!("Таблица {t_num} – {clean_cap}")
                     };
-                    let cap_tex = render_inline(&full_cap, Some(refs), true, false, false, true);
-                    let cont_tex = render_inline(
+                    let cap_tex = render_inline_opts(
+                        &full_cap,
+                        Some(refs),
+                        true,
+                        false,
+                        false,
+                        true,
+                        false,
+                        false,
+                    );
+                    let cont_tex = render_inline_opts(
                         &format!("Продолжение таблицы {t_num}"),
                         Some(refs),
                         true,
+                        false,
+                        false,
                         false,
                         false,
                         false,
@@ -1289,7 +1440,7 @@ fn render_blocks(
                 let last_foot = if parsed_rows.is_empty() {
                     "\\endfoot\n\\endlastfoot\n"
                 } else {
-                    "\\endfoot\n\\hline\n\\endlastfoot\n"
+                    "\\hline\n\\endfoot\n\\hline\n\\endlastfoot\n"
                 };
 
                 out.push_str(&format!(
@@ -1351,12 +1502,13 @@ fn render_blocks(
                 blocks: inner,
                 ..
             } => {
-                let app_letter = escape_latex_text(letter);
-                let app_status = escape_latex_text(status.trim());
+                let app_letter = escape_latex_text(&letter.to_uppercase());
+                let app_status = escape_latex_text(&status.trim().to_lowercase());
                 let app_title = if title.trim().is_empty() {
                     String::new()
                 } else {
-                    render_heading_upper(title.trim(), refs)
+                    let norm_t = normalize_caption_text(title.trim());
+                    render_inline_opts(&norm_t, Some(refs), true, false, false, true, false, false)
                 };
                 let lbl_cmd = label
                     .as_ref()
@@ -1690,11 +1842,11 @@ pub fn render_document(
   \nopagebreak[4]\vspace{0.25\baselineskip}\nopagebreak[4]%
 }
 
-% Equation spacing (GOST 7.32-2017 p. 6.8.1: free space above and below display formulas)
-\setlength{\abovedisplayskip}{0.65\baselineskip}
-\setlength{\belowdisplayskip}{0.65\baselineskip}
-\setlength{\abovedisplayshortskip}{0.45\baselineskip}
-\setlength{\belowdisplayshortskip}{0.45\baselineskip}
+% Equation spacing (GOST 7.32-2017 p. 6.8.1: at least one free line above and below display formulas)
+\setlength{\abovedisplayskip}{1\baselineskip}
+\setlength{\belowdisplayskip}{1\baselineskip}
+\setlength{\abovedisplayshortskip}{0.75\baselineskip}
+\setlength{\belowdisplayshortskip}{0.75\baselineskip}
 
 \begin{document}
 "#;

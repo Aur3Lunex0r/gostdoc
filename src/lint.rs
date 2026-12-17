@@ -8,7 +8,7 @@ use crate::frontmatter::{interpolate_data, parse_frontmatter};
 use crate::parser::{find_obsidian_image, parse_blocks, Block};
 use crate::refs::{collect_refs, Counters, RefRegistry};
 
-static FORBIDDEN_APP_LETTERS: &[char] = &['Ё', 'З', 'Й', 'О', 'Ч', 'Ъ', 'Ы', 'Ь'];
+static FORBIDDEN_APP_LETTERS: &[char] = &['Ё', 'З', 'Й', 'О', 'Ч', 'Ъ', 'Ы', 'Ь', 'I', 'O'];
 static FORBIDDEN_LIST_LETTERS: &[char] = &['ё', 'з', 'й', 'о', 'ч', 'ъ', 'ы', 'ь'];
 
 static REF_EXPLICIT_RX: Lazy<Regex> = Lazy::new(|| {
@@ -390,9 +390,10 @@ fn check_blocks(
                 ..
             } => {
                 if let Some(ch) = letter.chars().next() {
-                    if letter.chars().count() == 1 && FORBIDDEN_APP_LETTERS.contains(&ch) {
+                    let upper = ch.to_uppercase().next().unwrap_or(ch);
+                    if letter.chars().count() == 1 && FORBIDDEN_APP_LETTERS.contains(&upper) {
                         errors.push(format!(
-                            "[APPENDIX] Запрещённая буква приложения '{letter}' по ГОСТ 7.32–2017 (исключены Ё, З, Й, О, Ч, Ъ, Ы, Ь)."
+                            "[APPENDIX] Запрещённая буква приложения '{letter}' по ГОСТ 7.32–2017 п. 6.17.4 (исключены Ё, З, Й, О, Ч, Ъ, Ы, Ь и латинские I, O)."
                         ));
                     }
                 }
