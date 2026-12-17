@@ -536,12 +536,12 @@ fn test_code_listing_single_spacing_no_ghost_lines_and_gost_captions() {
 
     let tex = generate_latex_from_str(md, Path::new(".")).unwrap();
 
-    // Must use single spacing (\setstretch{1}) and 12pt/14pt (never 12pt/18pt, \singlespacing, or fvextra >=1.6-only keys)
+    // Must use single spacing (\setstretch{1} + \linespread{1}) and 12pt/14pt (never 12pt/18pt, \singlespacing, formatcom=\setstretch, or fvextra >=1.6-only keys)
     assert!(!tex.contains(r"\singlespacing"));
     assert!(!tex.contains("breakcollapsespaces"));
+    assert!(!tex.contains(r"formatcom=\setstretch"));
     assert!(!tex.contains(r"\fontsize{12pt}{18pt}"));
-    assert!(tex.contains(r"fontsize=\fontsize{12pt}{14pt}\selectfont"));
-    assert!(tex.contains(r"formatcom=\setstretch{1}"));
+    assert!(tex.contains(r"fontsize=\linespread{1}\fontsize{12pt}{14pt}\selectfont"));
     assert!(tex.contains(r"listparameters={\setlength{\topsep}{0pt}\setlength{\partopsep}{0pt}\setlength{\parsep}{0pt}\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}}"));
     assert!(tex.contains("\\setstretch{1}%\n\\setlength{\\parindent}{0pt}%"));
 

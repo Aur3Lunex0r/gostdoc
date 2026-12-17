@@ -936,7 +936,7 @@ fn render_blocks(
                     out.push_str("\\vspace{0.25\\baselineskip}\\nopagebreak[4]\n");
                 }
 
-                let verb_opts = "fontsize=\\fontsize{12pt}{14pt}\\selectfont,formatcom=\\setstretch{1},tabsize=4,breaklines=true,breakanywhere=true,breaksymbolleft={},breaksymbolright={},listparameters={\\setlength{\\topsep}{0pt}\\setlength{\\partopsep}{0pt}\\setlength{\\parsep}{0pt}\\setlength{\\itemsep}{0pt}\\setlength{\\parskip}{0pt}}";
+                let verb_opts = "fontsize=\\linespread{1}\\fontsize{12pt}{14pt}\\selectfont,tabsize=4,breaklines=true,breakanywhere=true,breaksymbolleft={},breaksymbolright={},listparameters={\\setlength{\\topsep}{0pt}\\setlength{\\partopsep}{0pt}\\setlength{\\parsep}{0pt}\\setlength{\\itemsep}{0pt}\\setlength{\\parskip}{0pt}}";
                 if !clean_text.contains(r"\end{Verbatim}") {
                     out.push_str(&format!(
                         "\\begingroup\n\
