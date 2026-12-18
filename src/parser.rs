@@ -1,9 +1,46 @@
 use once_cell::sync::Lazy;
 use regex::Regex;
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use walkdir::WalkDir;
+use std::sync::Mutex;
+use walkdir::{DirEntry, WalkDir};
+
+static VAULT_FILE_INDEX: Lazy<Mutex<HashMap<PathBuf, HashMap<OsString, PathBuf>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn is_skipped_vault_dir(entry: &DirEntry) -> bool {
+    if !entry.file_type().is_dir() {
+        return false;
+    }
+    matches!(
+        entry.file_name().to_str(),
+        Some(".git" | ".obsidian" | ".trash" | "node_modules" | "target" | "dist" | ".venv" | "__pycache__")
+    )
+}
+
+fn lookup_in_vault_cached(root: &Path, fname: &std::ffi::OsStr) -> Option<PathBuf> {
+    let mut cache = VAULT_FILE_INDEX.lock().unwrap_or_else(|e| e.into_inner());
+    let index = cache.entry(root.to_path_buf()).or_insert_with(|| {
+        let mut map = HashMap::new();
+        for entry in WalkDir::new(root)
+            .into_iter()
+            .filter_entry(|e| e.depth() == 0 || !is_skipped_vault_dir(e))
+            .filter_map(|e| e.ok())
+        {
+            if entry.file_type().is_file() {
+                map.entry(entry.file_name().to_os_string())
+                    .or_insert_with(|| entry.into_path());
+            }
+        }
+        map
+    });
+    index
+        .get(fname)
+        .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+}
 
 use crate::{GostError, Result};
 
@@ -773,11 +810,8 @@ pub fn find_obsidian_image(target: &str, md_dir: &Path) -> Result<PathBuf> {
         }
     }
     if let (Some(root), Some(fname)) = (vault_root, file_name) {
-        for entry in WalkDir::new(&root).into_iter().filter_map(|e| e.ok()) {
-            if entry.file_type().is_file() && entry.file_name() == fname {
-                let path = entry.into_path();
-                return Ok(path.canonicalize().unwrap_or(path));
-            }
+        if let Some(found) = lookup_in_vault_cached(&root, fname) {
+            return Ok(found);
         }
     }
 

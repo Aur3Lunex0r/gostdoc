@@ -1700,22 +1700,38 @@ fn build_titlepage_latex(meta: &Frontmatter) -> String {
     )
 }
 
-const PREAMBLE_FONTS: &str = r#"\IfFontExistsTF{Times New Roman}{%
+const PREAMBLE_FONTS_TEXT_BY_NAME: &str = r#"\IfFontExistsTF{Times New Roman}{%
   \setmainfont{Times New Roman}%
-  \newfontfamily\cyrillicfont{Times New Roman}%
-  \newfontfamily\cyrillicfontsf{Times New Roman}%
 }{%
   \setmainfont{Liberation Serif}%
-  \newfontfamily\cyrillicfont{Liberation Serif}%
-  \newfontfamily\cyrillicfontsf{Liberation Serif}%
 }
 \IfFontExistsTF{Courier New}{%
   \setmonofont{Courier New}%
-  \newfontfamily\cyrillicfonttt{Courier New}%
 }{%
   \setmonofont{Liberation Mono}[Scale=0.86]%
-  \newfontfamily\cyrillicfonttt{Liberation Mono}[Scale=0.86]%
+}"#;
+
+const PREAMBLE_FONTS_MATH_BY_NAME: &str = r#"\IfFontExistsTF{texgyretermes-math.otf}{%
+  \setmathfont{texgyretermes-math.otf}%
+}{%
+  \IfFontExistsTF{TeX Gyre Termes Math}{%
+    \setmathfont{TeX Gyre Termes Math}%
+  }{}%
+}"#;
+
+const PREAMBLE_FONTS: &str = r#"\IfFontExistsTF{Times New Roman}{%
+  \setmainfont{Times New Roman}%
+}{%
+  \setmainfont{Liberation Serif}%
 }
+\IfFontExistsTF{Courier New}{%
+  \setmonofont{Courier New}%
+}{%
+  \setmonofont{Liberation Mono}[Scale=0.86]%
+}
+\let\cyrillicfont\rmfamily
+\let\cyrillicfontsf\rmfamily
+\let\cyrillicfonttt\ttfamily
 \IfFontExistsTF{texgyretermes-math.otf}{%
   \setmathfont{texgyretermes-math.otf}%
 }{%
@@ -1724,10 +1740,13 @@ const PREAMBLE_FONTS: &str = r#"\IfFontExistsTF{Times New Roman}{%
   }{}%
 }"#;
 
-const PREAMBLE_GOST_MACROS: &str = r#"% Reusable measurement box for GOST 7.32 auto-wrapping equations & RSA numbers
-\newsavebox{\gostEqBox}
+const PREAMBLE_RUSSIAN_HYPHEN: &str = r#"\makeatletter
+\AtBeginDocument{%
+  \@ifundefined{l@russian}{}{\language=\l@russian\lefthyphenmin=2\righthyphenmin=2}%
+}
+\makeatother"#;
 
-% Russian GOST math operators (compatible with both Obsidian \operatorname{...} and Russian TeX macros)
+const PREAMBLE_MATH_OPERATORS: &str = r#"% Russian GOST math operators (compatible with both Obsidian \operatorname{...} and Russian TeX macros)
 \DeclareMathOperator{\tg}{tg}
 \DeclareMathOperator{\ctg}{ctg}
 \DeclareMathOperator{\arctg}{arctg}
@@ -1743,7 +1762,10 @@ const PREAMBLE_GOST_MACROS: &str = r#"% Reusable measurement box for GOST 7.32 a
 \AtBeginDocument{%
   \def\th{\operatorname{th}}%
   \def\lg{\operatorname{lg}}%
-}
+}"#;
+
+const PREAMBLE_GOST_CORE_MACROS: &str = r#"% Reusable measurement box for GOST 7.32 auto-wrapping equations & RSA numbers
+\newsavebox{\gostEqBox}
 
 % GOST 7.32 indentation, hyphenation & widow/orphan control
 \setlength{\parindent}{1.25cm}
@@ -1858,14 +1880,36 @@ const PREAMBLE_SPACING: &str = r#"\onehalfspacing
 \setlength{\abovedisplayshortskip}{0.75\baselineskip}
 \setlength{\belowdisplayshortskip}{0.75\baselineskip}"#;
 
-/// Precompiled XeLaTeX format tiers.
-/// - `Extended`: precompiles almost the entire preamble (including `unicode-math`, `polyglossia`, `hyperref`),
-///   deferring only system OpenType font selection and `\setdefaultlanguage` to runtime.
-/// - `Safe`: fallback for TeX Live versions where `fontspec`/`unicode-math` forbids `\dump`; precompiles
-///   `extarticle`, `geometry`, `amsmath`, `fvextra`, `longtable`, `tocloft`, `footmisc`, `fancyhdr`, and all GOST macros.
+const PREAMBLE_FAST_PDF: &str = r#"\AtBeginDocument{\special{dvipdfmx:config z 1}}"#;
+
+/// Precompiled `.fmt` flavor:
+/// - `NoMath`: skips `amsmath`, `unicode-math`, `icomma`, and `TeX Gyre Termes Math` (~500-600 ms faster/pass).
+/// - `Math`: includes full `amsmath` + `unicode-math` + `icomma` + `TeX Gyre Termes Math`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FmtFlavor {
+    NoMath,
+    Math,
+}
+
+impl FmtFlavor {
+    pub fn id(self) -> &'static str {
+        match self {
+            FmtFlavor::NoMath => "nomath",
+            FmtFlavor::Math => "math",
+        }
+    }
+}
+
+/// Precompiled XeLaTeX format tiers (tried from fastest to most conservative):
+/// - `Extended`: precompiles ALL packages (including `fontspec` or `unicode-math` + `hyperref`),
+///   deferring only font file selection and `\onehalfspacing` to runtime.
+/// - `Fast`: precompiles everything including `hyperref` and `\l@russian`, deferring only
+///   `fontspec` (or `unicode-math` + `icomma`) and font files to runtime.
+/// - `Safe`: fallback for TeX Live builds where `hyperref` must also load after `fontspec`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum FmtTier {
     Extended,
+    Fast,
     Safe,
 }
 
@@ -1873,97 +1917,184 @@ impl FmtTier {
     pub fn id(self) -> &'static str {
         match self {
             FmtTier::Extended => "ext",
+            FmtTier::Fast => "fast",
             FmtTier::Safe => "safe",
         }
     }
 
-    /// Returns the `xelatex -ini` initialization source ending with `\dump`.
-    pub fn ini_source(self) -> String {
-        match self {
-            FmtTier::Extended => format!(
-                "\\def\\encodingdefault{{OT1}}\\normalfont\n\
-                 \\everyjob\\expandafter{{\\the\\everyjob\\def\\encodingdefault{{TU}}\\normalfont}}\n\
-                 \\documentclass[a4paper,14pt]{{extarticle}}\n\
-                 \\usepackage[left=30mm,right=15mm,top=20mm,bottom=20mm]{{geometry}}\n\
-                 \\usepackage{{amsmath}}\n\
-                 \\usepackage{{unicode-math}}\n\
-                 \\def\\encodingdefault{{OT1}}\n\
-                 \\usepackage{{polyglossia}}\n\
-                 \\def\\encodingdefault{{OT1}}\n\
-                 \\usepackage{{icomma}}\n\
-                 \\usepackage{{seqsplit}}\n\
-                 \\usepackage{{setspace}}\n\
-                 \\usepackage{{indentfirst}}\n\
-                 \\usepackage{{fancyhdr}}\n\
-                 \\usepackage{{graphicx}}\n\
-                 \\usepackage{{longtable}}\n\
-                 \\usepackage{{array}}\n\
-                 \\usepackage{{calc}}\n\
-                 \\usepackage{{pdflscape}}\n\
-                 \\usepackage{{fvextra}}\n\
-                 \\usepackage{{needspace}}\n\
-                 \\usepackage{{tocloft}}\n\
-                 \\usepackage[bottom,hang]{{footmisc}}\n\
-                 \\usepackage[hidelinks,unicode]{{hyperref}}\n\
-                 \n\
-                 {PREAMBLE_GOST_MACROS}\n\
-                 \\dump\n"
-            ),
-            FmtTier::Safe => format!(
-                "\\def\\encodingdefault{{OT1}}\\normalfont\n\
-                 \\everyjob\\expandafter{{\\the\\everyjob\\def\\encodingdefault{{TU}}\\normalfont}}\n\
-                 \\documentclass[a4paper,14pt]{{extarticle}}\n\
-                 \\usepackage[left=30mm,right=15mm,top=20mm,bottom=20mm]{{geometry}}\n\
-                 \\usepackage{{amsmath}}\n\
-                 \\usepackage{{seqsplit}}\n\
-                 \\usepackage{{setspace}}\n\
-                 \\usepackage{{indentfirst}}\n\
-                 \\usepackage{{fancyhdr}}\n\
-                 \\usepackage{{graphicx}}\n\
-                 \\usepackage{{longtable}}\n\
-                 \\usepackage{{array}}\n\
-                 \\usepackage{{calc}}\n\
-                 \\usepackage{{pdflscape}}\n\
-                 \\usepackage{{fvextra}}\n\
-                 \\usepackage{{needspace}}\n\
-                 \\usepackage{{tocloft}}\n\
-                 \\usepackage[bottom,hang]{{footmisc}}\n\
-                 \n\
-                 {PREAMBLE_GOST_MACROS}\n\
-                 \\dump\n"
-            ),
+    pub fn all_in_priority_order() -> [FmtTier; 3] {
+        [FmtTier::Extended, FmtTier::Fast, FmtTier::Safe]
+    }
+}
+
+/// Builds a zero-Fontconfig direct-path fontspec block when canonical bundled font files exist
+/// in `<runtime>/fonts/direct/`. Returns `None` if files are missing or path contains unsafe TeX chars.
+pub fn direct_fonts_latex(direct_dir: &Path, with_math: bool) -> Option<String> {
+    let main_reg = direct_dir.join("gost-main-regular.ttf");
+    let mono_reg = direct_dir.join("gost-mono-regular.ttf");
+    if !main_reg.is_file() || !mono_reg.is_file() {
+        return None;
+    }
+    if with_math && !direct_dir.join("gost-math.otf").is_file() {
+        return None;
+    }
+
+    let dir_str = direct_dir.to_str()?;
+    if dir_str.is_empty()
+        || !dir_str.is_ascii()
+        || dir_str
+            .chars()
+            .any(|c| matches!(c, '%' | '{' | '}' | '#' | '~' | '\\' | '"' | ',' | '[' | ']'))
+    {
+        return None;
+    }
+    let path_opt = if dir_str.ends_with('/') {
+        dir_str.to_string()
+    } else {
+        format!("{dir_str}/")
+    };
+
+    let build_family = |cmd: &str, prefix: &str| -> String {
+        let mut opts = vec![format!("Path={path_opt}")];
+        if direct_dir.join(format!("{prefix}-bold.ttf")).is_file() {
+            opts.push(format!("BoldFont={prefix}-bold.ttf"));
         }
+        if direct_dir.join(format!("{prefix}-italic.ttf")).is_file() {
+            opts.push(format!("ItalicFont={prefix}-italic.ttf"));
+        }
+        if direct_dir
+            .join(format!("{prefix}-bolditalic.ttf"))
+            .is_file()
+        {
+            opts.push(format!("BoldItalicFont={prefix}-bolditalic.ttf"));
+        }
+        format!(
+            "\\{cmd}{{{prefix}-regular.ttf}}[{}]\n",
+            opts.join(",")
+        )
+    };
+
+    let mut out = String::new();
+    out.push_str(&build_family("setmainfont", "gost-main"));
+    out.push_str(&build_family("setmonofont", "gost-mono"));
+    if with_math {
+        out.push_str(&format!(
+            "\\setmathfont{{gost-math.otf}}[Path={path_opt}]\n"
+        ));
+    }
+    Some(out)
+}
+
+impl FmtTier {
+    /// Returns the `xelatex -ini` initialization source ending with `\dump`.
+    pub fn ini_source(self, flavor: FmtFlavor) -> String {
+        let mut s = String::new();
+        s.push_str("\\def\\encodingdefault{OT1}\\normalfont\n");
+        s.push_str(
+            "\\everyjob\\expandafter{\\the\\everyjob\\def\\encodingdefault{TU}\\normalfont}\n",
+        );
+        s.push_str("\\documentclass[a4paper,14pt]{extarticle}\n");
+        s.push_str("\\usepackage[left=30mm,right=15mm,top=20mm,bottom=20mm]{geometry}\n");
+
+        if flavor == FmtFlavor::Math {
+            s.push_str("\\usepackage{amsmath}\n");
+        }
+        if self == FmtTier::Extended {
+            match flavor {
+                FmtFlavor::Math => {
+                    s.push_str("\\usepackage{unicode-math}\n");
+                    s.push_str("\\def\\encodingdefault{OT1}\n");
+                    s.push_str("\\usepackage{icomma}\n");
+                }
+                FmtFlavor::NoMath => {
+                    s.push_str("\\usepackage{fontspec}\n");
+                    s.push_str("\\def\\encodingdefault{OT1}\n");
+                }
+            }
+        }
+
+        s.push_str("\\usepackage{seqsplit}\n");
+        s.push_str("\\usepackage{setspace}\n");
+        s.push_str("\\usepackage{indentfirst}\n");
+        s.push_str("\\usepackage{fancyhdr}\n");
+        s.push_str("\\usepackage{graphicx}\n");
+        s.push_str("\\usepackage{longtable}\n");
+        s.push_str("\\usepackage{array}\n");
+        s.push_str("\\usepackage{calc}\n");
+        s.push_str("\\usepackage{pdflscape}\n");
+        s.push_str("\\usepackage{fvextra}\n");
+        s.push_str("\\usepackage{needspace}\n");
+        s.push_str("\\usepackage{tocloft}\n");
+        s.push_str("\\usepackage[bottom,hang]{footmisc}\n");
+
+        if self != FmtTier::Safe {
+            s.push_str("\\usepackage[hidelinks,unicode]{hyperref}\n");
+        }
+
+        s.push('\n');
+        s.push_str(PREAMBLE_RUSSIAN_HYPHEN);
+        s.push('\n');
+        if flavor == FmtFlavor::Math {
+            s.push_str(PREAMBLE_MATH_OPERATORS);
+            s.push('\n');
+        }
+        s.push_str(PREAMBLE_GOST_CORE_MACROS);
+        s.push('\n');
+        s.push_str(PREAMBLE_FAST_PDF);
+        s.push('\n');
+        s.push_str("\\dump\n");
+        s
     }
 
     /// Returns the lightweight runtime header prepended right before `\begin{document}` when using this `.fmt`.
-    pub fn runtime_header(self) -> String {
-        match self {
-            FmtTier::Extended => format!(
-                "\\setdefaultlanguage{{russian}}\n\
-                 \\setotherlanguage{{english}}\n\
-                 {PREAMBLE_FONTS}\n\
-                 {PREAMBLE_SPACING}\n"
-            ),
-            FmtTier::Safe => format!(
-                "\\usepackage{{unicode-math}}\n\
-                 \\usepackage{{polyglossia}}\n\
-                 \\setdefaultlanguage{{russian}}\n\
-                 \\setotherlanguage{{english}}\n\
-                 {PREAMBLE_FONTS}\n\
-                 \\usepackage{{icomma}}\n\
-                 \\usepackage[hidelinks,unicode]{{hyperref}}\n\
-                 {PREAMBLE_SPACING}\n"
-            ),
+    /// When `direct_fonts_dir` contains canonical bundled font files, emits zero-Fontconfig direct paths.
+    pub fn runtime_header(self, flavor: FmtFlavor, direct_fonts_dir: Option<&Path>) -> String {
+        let with_math = flavor == FmtFlavor::Math;
+        let mut s = String::new();
+
+        if self != FmtTier::Extended {
+            if with_math {
+                s.push_str("\\usepackage{unicode-math}\n");
+            } else {
+                s.push_str("\\usepackage{fontspec}\n");
+            }
         }
+
+        if let Some(direct) = direct_fonts_dir.and_then(|d| direct_fonts_latex(d, with_math)) {
+            s.push_str(&direct);
+        } else {
+            s.push_str(PREAMBLE_FONTS_TEXT_BY_NAME);
+            s.push('\n');
+            if with_math {
+                s.push_str(PREAMBLE_FONTS_MATH_BY_NAME);
+                s.push('\n');
+            }
+        }
+
+        if self != FmtTier::Extended && with_math {
+            s.push_str("\\usepackage{icomma}\n");
+        }
+        if self == FmtTier::Safe {
+            s.push_str("\\usepackage[hidelinks,unicode]{hyperref}\n");
+        }
+
+        s.push_str(PREAMBLE_SPACING);
+        s.push('\n');
+        s
     }
 
-    /// Minimal self-contained smoke test verifying Cyrillic, math, headings, tables, verbatim, and hyperref.
-    pub fn smoke_test_tex(self) -> String {
+    /// Minimal self-contained smoke test verifying Cyrillic, headings, tables, verbatim, hyperref, and (when Math) formulas.
+    pub fn smoke_test_tex(self, flavor: FmtFlavor, direct_fonts_dir: Option<&Path>) -> String {
+        let math_line = if flavor == FmtFlavor::Math {
+            "Кириллица и формула $E = mc^2$ со ссылкой на \\hyperref[gost-smoke-1]{раздел 1}.\n"
+        } else {
+            "Кириллица и программирование со ссылкой на \\hyperref[gost-smoke-1]{раздел 1}.\n"
+        };
         format!(
             "{}\n\
              \\begin{{document}}\n\
              \\gostHOneNum{{\\label{{gost-smoke-1}}}}{{1 Проверка формата}}\n\
-             Кириллица и формула $E = mc^2$ со ссылкой на \\hyperref[gost-smoke-1]{{раздел 1}}.\n\
+             {math_line}\
              \\begin{{longtable}}{{|p{{4cm}}|p{{4cm}}|}}\n\
              \\hline\n\
              Ключ & Значение \\\\\n\
@@ -1975,10 +2106,10 @@ impl FmtTier {
              a & 1 \\\\\n\
              \\end{{longtable}}\n\
              \\begin{{Verbatim}}[fontsize=\\linespread{{1}}\\fontsize{{12pt}}{{14pt}}\\selectfont]\n\
-             echo ok\n\
+             echo $HOME\n\
              \\end{{Verbatim}}\n\
              \\end{{document}}\n",
-            self.runtime_header()
+            self.runtime_header(flavor, direct_fonts_dir)
         )
     }
 }
@@ -1988,6 +2119,54 @@ pub fn body_from_full_tex(full_tex: &str) -> Option<&str> {
     let marker = "\n\\begin{document}\n";
     let idx = full_tex.find(marker)?;
     Some(&full_tex[idx + 1..])
+}
+
+/// Returns true if the document body contains any LaTeX math (ignoring `\begin{Verbatim}...\end{Verbatim}`
+/// and escaped `\$`), so math-free reports can skip loading `unicode-math` and `TeX Gyre Termes Math`.
+pub fn tex_has_math(full_tex: &str) -> bool {
+    let body = body_from_full_tex(full_tex).unwrap_or(full_tex);
+    let mut rest = body;
+    while !rest.is_empty() {
+        let chunk = if let Some(v_start) = rest.find("\\begin{Verbatim}") {
+            let before = &rest[..v_start];
+            let after_start = &rest[v_start + "\\begin{Verbatim}".len()..];
+            if let Some(v_end) = after_start.find("\\end{Verbatim}") {
+                rest = &after_start[v_end + "\\end{Verbatim}".len()..];
+            } else {
+                rest = "";
+            }
+            before
+        } else {
+            let all = rest;
+            rest = "";
+            all
+        };
+
+        if chunk.contains("\\[")
+            || chunk.contains("\\(")
+            || chunk.contains("\\begin{equation")
+            || chunk.contains("\\begin{align")
+            || chunk.contains("\\begin{gather")
+            || chunk.contains("\\begin{multline")
+            || chunk.contains("\\ensuremath{")
+        {
+            return true;
+        }
+
+        let bytes = chunk.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'$' {
+                return true;
+            }
+            i += 1;
+        }
+    }
+    false
 }
 
 /// Returns true when a cold build (no cached `.aux`/`.toc`) definitely requires at least 2 LaTeX passes.
@@ -2010,12 +2189,11 @@ pub fn log_requests_rerun(log_text: &str) -> bool {
         "Rerun to make",
         "Please rerun",
         "has changed.\n",
-        "Bookmark",
     ];
     MARKERS.iter().any(|m| log_text.contains(m))
 }
 
-/// Renders the full XeLaTeX document compliant with GOST 7.32–2017.
+/// Renders the full standalone XeLaTeX document compliant with GOST 7.32–2017.
 pub fn render_document(
     meta: &Frontmatter,
     blocks: &[Block],
@@ -2058,7 +2236,9 @@ pub fn render_document(
          \\usepackage[bottom,hang]{{footmisc}}\n\
          \\usepackage[hidelinks,unicode]{{hyperref}}\n\
          \n\
-         {PREAMBLE_GOST_MACROS}\n\
+         {PREAMBLE_MATH_OPERATORS}\n\
+         \n\
+         {PREAMBLE_GOST_CORE_MACROS}\n\
          \n\
          {PREAMBLE_SPACING}\n\
          \n\

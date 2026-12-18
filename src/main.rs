@@ -7,7 +7,9 @@ use std::process::{self, Command, Output};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gostdoc::generate_latex_from_file;
-use gostdoc::latex::{body_from_full_tex, log_requests_rerun, tex_needs_multipass, FmtTier};
+use gostdoc::latex::{
+    body_from_full_tex, log_requests_rerun, tex_has_math, tex_needs_multipass, FmtFlavor, FmtTier,
+};
 use gostdoc::lint::lint_markdown_file;
 use gostdoc::typography::normalize_md_double_dashes;
 
@@ -15,6 +17,11 @@ use gostdoc::typography::normalize_md_double_dashes;
 const KPATHSEA_SEP: &str = ";";
 #[cfg(not(windows))]
 const KPATHSEA_SEP: &str = ":";
+
+#[cfg(windows)]
+const PATH_ENV_SEP: &str = ";";
+#[cfg(not(windows))]
+const PATH_ENV_SEP: &str = ":";
 
 const AUX_CACHE_FILES: &[&str] = &["document.aux", "document.toc", "document.out"];
 
@@ -72,6 +79,7 @@ struct CachedFmt {
     name: String,
     dir: PathBuf,
     tier: FmtTier,
+    flavor: FmtFlavor,
     writable: bool,
 }
 
@@ -104,6 +112,10 @@ struct BuildOpts {
     /// Отключить кэширование .aux/.toc между повторными сборками
     #[arg(long)]
     no_cache: bool,
+
+    /// Вывести подробный профиль времени выполнения по этапам (или GOSTDOC_TIMINGS=1)
+    #[arg(long)]
+    timings: bool,
 }
 
 #[derive(Subcommand)]
@@ -169,7 +181,109 @@ fn user_cache_root() -> PathBuf {
     env::temp_dir().join("gostdoc-cache")
 }
 
-fn system_fmt_dir() -> Option<PathBuf> {
+fn portable_runtime_candidates() -> Vec<PathBuf> {
+    let mut cands = Vec::new();
+    if let Ok(v) = env::var("GOSTDOC_RUNTIME_DIR") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            cands.push(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            if let Some(parent) = exe_dir.parent() {
+                cands.push(parent.to_path_buf());
+                cands.push(parent.join("share").join("gostdoc").join("runtime"));
+            }
+        }
+    }
+    if let Ok(v) = env::var("XDG_DATA_HOME") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            cands.push(PathBuf::from(trimmed).join("gostdoc").join("runtime"));
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            cands.push(
+                PathBuf::from(trimmed)
+                    .join(".local")
+                    .join("share")
+                    .join("gostdoc")
+                    .join("runtime"),
+            );
+        }
+    }
+    cands.push(PathBuf::from("/usr/local/share/gostdoc/runtime"));
+    cands.push(PathBuf::from("/opt/gostdoc/runtime"));
+    cands
+}
+
+fn resolve_portable_runtime_dir() -> Option<PathBuf> {
+    for dir in portable_runtime_candidates() {
+        if dir.join("bin").join("xelatex").is_file()
+            || (dir.join("lib").join("ld-linux.so").is_file()
+                && dir.join("libexec").join("xelatex").is_file())
+        {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+fn portable_direct_fonts_dir(runtime_dir: Option<&Path>) -> Option<PathBuf> {
+    let rt = runtime_dir?;
+    let direct = rt.join("fonts").join("direct");
+    if direct.join("gost-main-regular.ttf").is_file()
+        && direct.join("gost-mono-regular.ttf").is_file()
+    {
+        Some(direct)
+    } else {
+        None
+    }
+}
+
+/// Builds a `Command` for XeLaTeX/LuaLaTeX.
+/// For the portable runtime, invokes bundled `ld-linux.so` directly (zero `/bin/sh` or subshell fork).
+fn build_engine_command(engine: LatexEngine, runtime_dir: Option<&Path>) -> Command {
+    if let Some(rt) = runtime_dir {
+        let ld = rt.join("lib").join("ld-linux.so");
+        let lib_dir = rt.join("lib");
+        let bin_dir = rt.join("bin");
+        let libexec_bin = rt.join("libexec").join(engine.bin_name());
+
+        if ld.is_file() && libexec_bin.is_file() {
+            let mut cmd = Command::new(&ld);
+            cmd.arg("--library-path").arg(&lib_dir).arg(&libexec_bin);
+
+            let mut new_path = OsString::from(&bin_dir);
+            if let Some(old_path) = env::var_os("PATH") {
+                new_path.push(PATH_ENV_SEP);
+                new_path.push(old_path);
+            }
+            cmd.env("PATH", new_path)
+                .env("GOSTDOC_TEXMFROOT", rt.join("texmf"))
+                .env("TEXMFCNF", rt.join("texmf").join("web2c"))
+                .env("OSFONTDIR", rt.join("fonts").join("ttf"))
+                .env("FONTCONFIG_FILE", rt.join("fonts").join("fonts.conf"))
+                .env("FONTCONFIG_PATH", rt.join("fonts"));
+            if env::var_os("HOME").is_none() {
+                cmd.env("HOME", "/tmp");
+            }
+            return cmd;
+        }
+
+        let wrapper = bin_dir.join(engine.bin_name());
+        if wrapper.is_file() {
+            return Command::new(wrapper);
+        }
+    }
+
+    Command::new(engine.bin_name())
+}
+
+fn system_fmt_dir(runtime_dir: Option<&Path>) -> Option<PathBuf> {
     if let Ok(v) = env::var("GOSTDOC_SYSTEM_FMT_DIR") {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
@@ -179,6 +293,12 @@ fn system_fmt_dir() -> Option<PathBuf> {
             }
         }
     }
+    if let Some(rt) = runtime_dir {
+        let rt_fmt = rt.join("fmt");
+        if rt_fmt.is_dir() {
+            return Some(rt_fmt);
+        }
+    }
     let default_sys = PathBuf::from("/opt/gostdoc-cache/fmt");
     if default_sys.is_dir() {
         return Some(default_sys);
@@ -186,30 +306,83 @@ fn system_fmt_dir() -> Option<PathBuf> {
     None
 }
 
-fn xelatex_version_sig() -> Option<String> {
-    let out = Command::new("xelatex").arg("--version").output().ok()?;
+fn engine_fingerprint(runtime_dir: Option<&Path>) -> String {
+    if let Some(rt) = runtime_dir {
+        let bin = rt.join("libexec").join("xetex");
+        if let Ok(meta) = fs::metadata(&bin) {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            return format!("portable:{}:{}:{}", bin.display(), meta.len(), mtime);
+        }
+    }
+    "system:xelatex".to_string()
+}
+
+fn xelatex_version_sig(runtime_dir: Option<&Path>) -> Option<String> {
+    // 1. Zero-subprocess path for portable bundle: pre-baked engine-sig.txt
+    if let Some(rt) = runtime_dir {
+        let baked = rt.join("fmt").join("engine-sig.txt");
+        if let Ok(raw) = fs::read_to_string(&baked) {
+            let sig = raw.lines().next().unwrap_or("").trim().to_string();
+            if !sig.is_empty() {
+                return Some(sig);
+            }
+        }
+    }
+
+    // 2. Zero-subprocess cache in user cache dir keyed by binary fingerprint
+    let fp = engine_fingerprint(runtime_dir);
+    let cache_file = user_cache_root().join("fmt").join("engine-sig.cache");
+    if let Ok(raw) = fs::read_to_string(&cache_file) {
+        let mut lines = raw.lines();
+        if let (Some(cached_fp), Some(cached_sig)) = (lines.next(), lines.next()) {
+            if cached_fp == fp && !cached_sig.trim().is_empty() {
+                return Some(cached_sig.trim().to_string());
+            }
+        }
+    }
+
+    // 3. Fallback: invoke `xelatex --version` once and persist the signature
+    let out = build_engine_command(LatexEngine::Xelatex, runtime_dir)
+        .arg("--version")
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let first_line = text.lines().next().unwrap_or("").trim().to_string();
     if first_line.is_empty() {
-        None
-    } else {
-        Some(first_line)
+        return None;
     }
+    if let Some(parent) = cache_file.parent() {
+        let _ = fs::create_dir_all(parent);
+        let _ = fs::write(&cache_file, format!("{fp}\n{first_line}\n"));
+    }
+    Some(first_line)
 }
 
-fn fmt_key_for_tier(engine_sig: &str, tier: FmtTier) -> String {
+/// Computes the `.fmt` cache key purely from engine version + tier + flavor + `.ini` source
+/// (never from runtime font paths), so a `.fmt` pre-warmed inside Docker matches on any host path.
+fn fmt_key_for_tier(engine_sig: &str, tier: FmtTier, flavor: FmtFlavor) -> String {
     let mut payload = String::new();
     payload.push_str(engine_sig);
     payload.push('\n');
     payload.push_str(tier.id());
     payload.push('\n');
-    payload.push_str(&tier.ini_source());
+    payload.push_str(flavor.id());
     payload.push('\n');
-    payload.push_str(&tier.runtime_header());
-    format!("gostdoc-{}-{}", tier.id(), fnv1a64_hex(payload.as_bytes()))
+    payload.push_str(&tier.ini_source(flavor));
+    format!(
+        "gostdoc-{}-{}-{}",
+        tier.id(),
+        flavor.id(),
+        fnv1a64_hex(payload.as_bytes())
+    )
 }
 
 fn build_texformats_env(dir: &Path) -> OsString {
@@ -221,7 +394,14 @@ fn build_texformats_env(dir: &Path) -> OsString {
     texformats
 }
 
-fn try_build_fmt_tier(fmt_dir: &Path, fmt_name: &str, tier: FmtTier) -> bool {
+fn try_build_fmt_tier(
+    fmt_dir: &Path,
+    fmt_name: &str,
+    tier: FmtTier,
+    flavor: FmtFlavor,
+    runtime_dir: Option<&Path>,
+    direct_fonts_dir: Option<&Path>,
+) -> bool {
     if fs::create_dir_all(fmt_dir).is_err() {
         return false;
     }
@@ -238,11 +418,11 @@ fn try_build_fmt_tier(fmt_dir: &Path, fmt_name: &str, tier: FmtTier) -> bool {
     let _guard = TempDirGuard(tmp_dir.clone());
 
     let ini_path = tmp_dir.join("preamble.tex");
-    if fs::write(&ini_path, tier.ini_source()).is_err() {
+    if fs::write(&ini_path, tier.ini_source(flavor)).is_err() {
         return false;
     }
 
-    let init_out = Command::new("xelatex")
+    let init_out = build_engine_command(LatexEngine::Xelatex, runtime_dir)
         .current_dir(&tmp_dir)
         .arg("-ini")
         .arg("-no-shell-escape")
@@ -259,12 +439,12 @@ fn try_build_fmt_tier(fmt_dir: &Path, fmt_name: &str, tier: FmtTier) -> bool {
         return false;
     }
 
-    // Smoke-test the freshly dumped format on Cyrillic, math, headings, longtable, Verbatim, hyperref.
+    // Smoke-test the freshly dumped format on Cyrillic, headings, longtable, Verbatim, hyperref (+ math when Math).
     let smoke_path = tmp_dir.join("smoke.tex");
-    if fs::write(&smoke_path, tier.smoke_test_tex()).is_err() {
+    if fs::write(&smoke_path, tier.smoke_test_tex(flavor, direct_fonts_dir)).is_err() {
         return false;
     }
-    let smoke_out = Command::new("xelatex")
+    let smoke_out = build_engine_command(LatexEngine::Xelatex, runtime_dir)
         .current_dir(&tmp_dir)
         .env("TEXFORMATS", build_texformats_env(&tmp_dir))
         .arg("-no-shell-escape")
@@ -289,20 +469,26 @@ fn try_build_fmt_tier(fmt_dir: &Path, fmt_name: &str, tier: FmtTier) -> bool {
     true
 }
 
-fn ensure_xelatex_fmt(verbose: bool) -> Option<CachedFmt> {
-    let engine_sig = xelatex_version_sig()?;
+fn ensure_xelatex_fmt(
+    flavor: FmtFlavor,
+    runtime_dir: Option<&Path>,
+    direct_fonts_dir: Option<&Path>,
+    verbose: bool,
+) -> Option<CachedFmt> {
+    let engine_sig = xelatex_version_sig(runtime_dir)?;
     let user_fmt_dir = user_cache_root().join("fmt");
-    let sys_fmt_dir = system_fmt_dir();
+    let sys_fmt_dir = system_fmt_dir(runtime_dir);
 
-    // 1. Fast path: check already-built format in user cache or read-only system cache
-    for tier in [FmtTier::Extended, FmtTier::Safe] {
-        let name = fmt_key_for_tier(&engine_sig, tier);
+    // 1. Fast path: check already-built format in user cache or read-only runtime/system cache
+    for tier in FmtTier::all_in_priority_order() {
+        let name = fmt_key_for_tier(&engine_sig, tier, flavor);
         let user_path = user_fmt_dir.join(format!("{name}.fmt"));
         if user_path.is_file() {
             return Some(CachedFmt {
                 name,
                 dir: user_fmt_dir,
                 tier,
+                flavor,
                 writable: true,
             });
         }
@@ -313,6 +499,7 @@ fn ensure_xelatex_fmt(verbose: bool) -> Option<CachedFmt> {
                     name,
                     dir: sys_dir.clone(),
                     tier,
+                    flavor,
                     writable: false,
                 });
             }
@@ -320,20 +507,28 @@ fn ensure_xelatex_fmt(verbose: bool) -> Option<CachedFmt> {
     }
 
     // 2. Slow path (runs once per TeX Live / gostdoc version): build and verify .fmt
-    for tier in [FmtTier::Extended, FmtTier::Safe] {
-        let name = fmt_key_for_tier(&engine_sig, tier);
+    for tier in FmtTier::all_in_priority_order() {
+        let name = fmt_key_for_tier(&engine_sig, tier, flavor);
         let skip_marker = user_fmt_dir.join(format!("{name}.skip"));
         if skip_marker.is_file() {
             continue;
         }
         if verbose {
-            eprintln!("Подготовка кэша XeLaTeX ({})...", tier.id());
+            eprintln!("Подготовка кэша XeLaTeX ({}-{})...", tier.id(), flavor.id());
         }
-        if try_build_fmt_tier(&user_fmt_dir, &name, tier) {
+        if try_build_fmt_tier(
+            &user_fmt_dir,
+            &name,
+            tier,
+            flavor,
+            runtime_dir,
+            direct_fonts_dir,
+        ) {
             return Some(CachedFmt {
                 name,
                 dir: user_fmt_dir,
                 tier,
+                flavor,
                 writable: true,
             });
         }
@@ -405,12 +600,13 @@ fn is_format_error(stdout: &str, stderr: &str) -> bool {
 
 fn run_latex_pass(
     engine: LatexEngine,
+    runtime_dir: Option<&Path>,
     work_dir: &Path,
     tex_file: &Path,
     fmt: Option<&CachedFmt>,
     draft: bool,
 ) -> std::io::Result<Output> {
-    let mut cmd = Command::new(engine.bin_name());
+    let mut cmd = build_engine_command(engine, runtime_dir);
     if let Some(f) = fmt {
         cmd.env("TEXFORMATS", build_texformats_env(&f.dir));
         cmd.arg(format!("-fmt={}", f.name));
@@ -453,6 +649,13 @@ fn print_latex_failure(
 }
 
 fn compile_pdf(input: &Path, opts: &BuildOpts) -> i32 {
+    let total_start = Instant::now();
+    let show_timings = opts.timings
+        || matches!(
+            env::var("GOSTDOC_TIMINGS").ok().as_deref(),
+            Some("1" | "true" | "TRUE" | "yes")
+        );
+
     let md_path = match input.canonicalize() {
         Ok(p) => p,
         Err(_) => {
@@ -471,6 +674,7 @@ fn compile_pdf(input: &Path, opts: &BuildOpts) -> i32 {
         }
     }
 
+    let lint_start = Instant::now();
     if !opts.no_lint {
         let errs = lint_markdown_file(&md_path);
         if !errs.is_empty() {
@@ -483,6 +687,7 @@ fn compile_pdf(input: &Path, opts: &BuildOpts) -> i32 {
             );
         }
     }
+    let lint_ms = lint_start.elapsed().as_millis();
 
     let out_pdf = match &opts.output {
         Some(p) => {
@@ -501,6 +706,7 @@ fn compile_pdf(input: &Path, opts: &BuildOpts) -> i32 {
         }
     }
 
+    let tex_start = Instant::now();
     let tex_code = match generate_latex_from_file(&md_path) {
         Ok(code) => code,
         Err(e) => {
@@ -508,6 +714,7 @@ fn compile_pdf(input: &Path, opts: &BuildOpts) -> i32 {
             return 1;
         }
     };
+    let tex_ms = tex_start.elapsed().as_millis();
 
     if opts.keep_tex {
         let kept_tex = out_pdf.with_extension("tex");
@@ -536,17 +743,33 @@ fn compile_pdf(input: &Path, opts: &BuildOpts) -> i32 {
     let tmp_tex = work_dir.join("document.tex");
     let tmp_pdf = work_dir.join("document.pdf");
 
-    // Prepare precompiled XeLaTeX format (.fmt) when enabled
+    let runtime_dir = resolve_portable_runtime_dir();
+    let direct_fonts_dir = portable_direct_fonts_dir(runtime_dir.as_deref());
+    let flavor = if tex_has_math(&tex_code) {
+        FmtFlavor::Math
+    } else {
+        FmtFlavor::NoMath
+    };
+
+    let fmt_start = Instant::now();
     let mut active_fmt: Option<CachedFmt> = if opts.engine == LatexEngine::Xelatex && !opts.no_fmt {
-        ensure_xelatex_fmt(false)
+        ensure_xelatex_fmt(
+            flavor,
+            runtime_dir.as_deref(),
+            direct_fonts_dir.as_deref(),
+            false,
+        )
     } else {
         None
     };
+    let fmt_ms = fmt_start.elapsed().as_millis();
 
     let write_compile_tex = |fmt_opt: Option<&CachedFmt>| -> std::io::Result<()> {
         if let Some(fmt) = fmt_opt {
             if let Some(body) = body_from_full_tex(&tex_code) {
-                let mut fast_tex = fmt.tier.runtime_header();
+                let mut fast_tex = fmt
+                    .tier
+                    .runtime_header(fmt.flavor, direct_fonts_dir.as_deref());
                 fast_tex.push('\n');
                 fast_tex.push_str(body);
                 return fs::write(&tmp_tex, fast_tex);
@@ -574,6 +797,7 @@ fn compile_pdf(input: &Path, opts: &BuildOpts) -> i32 {
     let mut pass: u8 = 1;
     let mut retried_clean_aux = false;
     let mut retried_without_fmt = false;
+    let mut pass_timings: Vec<String> = Vec::new();
 
     while pass <= passes {
         let is_final = pass == passes;
@@ -585,13 +809,16 @@ fn compile_pdf(input: &Path, opts: &BuildOpts) -> i32 {
             None
         };
 
+        let pass_start = Instant::now();
         let output = run_latex_pass(
             opts.engine,
+            runtime_dir.as_deref(),
             &work_dir,
             &tmp_tex,
             active_fmt.as_ref(),
             use_draft,
         );
+        let pass_ms = pass_start.elapsed().as_millis();
 
         match output {
             Ok(out) => {
@@ -618,6 +845,7 @@ fn compile_pdf(input: &Path, opts: &BuildOpts) -> i32 {
                         clear_work_aux(&work_dir);
                         seeded_from_cache = false;
                         pass = 1;
+                        pass_timings.clear();
                         continue;
                     }
 
@@ -628,6 +856,7 @@ fn compile_pdf(input: &Path, opts: &BuildOpts) -> i32 {
                         clear_work_aux(&work_dir);
                         let _ = fs::remove_dir_all(&aux_dir);
                         pass = 1;
+                        pass_timings.clear();
                         continue;
                     }
 
@@ -643,20 +872,21 @@ fn compile_pdf(input: &Path, opts: &BuildOpts) -> i32 {
                     return out.status.code().unwrap_or(1);
                 }
 
+                let mode_tag = if use_draft { "no-pdf" } else { "pdf" };
+                pass_timings.push(format!("pass{pass}({mode_tag})={pass_ms}ms"));
+
                 // Early exit when a non-draft pass produced PDF and .aux/.toc are completely converged
                 if let Some(before) = pre_aux {
                     let after = snapshot_aux_state(&work_dir);
                     if before == after && !log_requests_rerun(&stdout_str) && tmp_pdf.is_file() {
                         break;
                     }
-                    // If .aux/.toc did change on pass 1 and we still have >= 2 passes left,
-                    // treat subsequent passes as converging cold passes.
                     seeded_from_cache = false;
                 }
             }
             Err(e) => {
                 eprintln!(
-                    "ERROR: Не удалось запустить '{engine_bin}': {e}. Установите texlive-xetex (или запустите `bash install.sh`)."
+                    "ERROR: Не удалось запустить '{engine_bin}': {e}. Запустите `bash install.sh` для установки автономного комплекта."
                 );
                 return 127;
             }
@@ -682,6 +912,28 @@ fn compile_pdf(input: &Path, opts: &BuildOpts) -> i32 {
         return 1;
     }
 
+    if show_timings {
+        let fmt_label = match &active_fmt {
+            Some(f) => format!("{}-{}", f.tier.id(), f.flavor.id()),
+            None => "none".to_string(),
+        };
+        let font_mode = if direct_fonts_dir.is_some() {
+            "direct"
+        } else {
+            "fontconfig"
+        };
+        eprintln!(
+            "TIMINGS: lint={}ms | tex={}ms | fmt={}ms ({}, fonts={}) | {} | total={}ms",
+            lint_ms,
+            tex_ms,
+            fmt_ms,
+            fmt_label,
+            font_mode,
+            pass_timings.join(" | "),
+            total_start.elapsed().as_millis()
+        );
+    }
+
     println!("PDF OK: {}", out_pdf.display());
     0
 }
@@ -701,26 +953,40 @@ fn run_warmup(clear: bool) -> i32 {
         return 0;
     }
 
-    let started = Instant::now();
-    match ensure_xelatex_fmt(true) {
-        Some(fmt) => {
-            let ms = started.elapsed().as_millis();
-            println!(
-                "FMT OK: {} (tier={}, {} ms, {})",
-                fmt.name,
-                fmt.tier.id(),
-                ms,
-                fmt.dir.display()
-            );
-            0
-        }
-        None => {
-            eprintln!(
-                "WARNING: Не удалось создать предкомпилированный .fmt для XeLaTeX (сборка PDF продолжит работать в обычном режиме)."
-            );
-            1
+    let runtime_dir = resolve_portable_runtime_dir();
+    let direct_fonts_dir = portable_direct_fonts_dir(runtime_dir.as_deref());
+    let mut ok_count = 0usize;
+
+    for flavor in [FmtFlavor::NoMath, FmtFlavor::Math] {
+        let started = Instant::now();
+        match ensure_xelatex_fmt(
+            flavor,
+            runtime_dir.as_deref(),
+            direct_fonts_dir.as_deref(),
+            true,
+        ) {
+            Some(fmt) => {
+                let ms = started.elapsed().as_millis();
+                println!(
+                    "FMT OK: {} (tier={}-{}, {} ms, {})",
+                    fmt.name,
+                    fmt.tier.id(),
+                    fmt.flavor.id(),
+                    ms,
+                    fmt.dir.display()
+                );
+                ok_count += 1;
+            }
+            None => {
+                eprintln!(
+                    "WARNING: Не удалось создать .fmt для режима {} (сборка PDF продолжит работать в обычном режиме).",
+                    flavor.id()
+                );
+            }
         }
     }
+
+    if ok_count > 0 { 0 } else { 1 }
 }
 
 fn emit_tex(input: &Path, output: Option<&Path>) -> i32 {
@@ -819,7 +1085,7 @@ fn main() {
                 compile_pdf(&input, &cli.build_opts)
             } else {
                 eprintln!(
-                    "Использование: gostdoc <report.md> [-o out.pdf] [--keep-tex] [--no-lint] [--no-fmt] [--no-cache]"
+                    "Использование: gostdoc <report.md> [-o out.pdf] [--keep-tex] [--no-lint] [--no-fmt] [--no-cache] [--timings]"
                 );
                 eprintln!("См. `gostdoc --help` для всех подкоманд.");
                 2
@@ -843,6 +1109,7 @@ mod cli_tests {
             "--keep-tex",
             "--no-fmt",
             "--no-cache",
+            "--timings",
         ])
         .expect("direct build args should parse");
         assert!(c1.command.is_none());
@@ -851,6 +1118,7 @@ mod cli_tests {
         assert!(c1.build_opts.keep_tex);
         assert!(c1.build_opts.no_fmt);
         assert!(c1.build_opts.no_cache);
+        assert!(c1.build_opts.timings);
 
         let c2 = Cli::try_parse_from(["gostdoc", "build", "report.md", "--no-lint"])
             .expect("build subcommand should parse");

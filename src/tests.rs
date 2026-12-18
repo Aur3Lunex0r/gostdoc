@@ -723,54 +723,79 @@ fn test_longtable_no_orphan_endfoot_or_stretch_needspace() {
 
 #[test]
 fn test_xelatex_fmt_tiers_and_multipass_helpers() {
-    use crate::latex::{body_from_full_tex, log_requests_rerun, tex_needs_multipass, FmtTier};
+    use crate::latex::{
+        body_from_full_tex, direct_fonts_latex, log_requests_rerun, tex_has_math,
+        tex_needs_multipass, FmtFlavor, FmtTier,
+    };
 
-    for tier in [FmtTier::Extended, FmtTier::Safe] {
-        let ini = tier.ini_source();
-        // Must switch to OT1 during initex and restore TU in \everyjob, and never load native fonts inside .ini
-        assert!(ini.starts_with("\\def\\encodingdefault{OT1}\\normalfont\n"));
-        assert!(ini.contains("\\everyjob\\expandafter{\\the\\everyjob\\def\\encodingdefault{TU}\\normalfont}"));
-        assert!(ini.ends_with("\\dump\n"));
-        assert!(!ini.contains("\\setmainfont"), "native font selection must not be dumped into .fmt");
-        assert!(!ini.contains("\\setmonofont"), "native mono font must not be dumped into .fmt");
-        assert!(!ini.contains("\\setmathfont"), "native math font must not be dumped into .fmt");
-        assert!(!ini.contains("\\setdefaultlanguage"), "language hook must stay at runtime");
-        assert!(!ini.contains("\\onehalfspacing"), "baselineskip-dependent spacing must stay at runtime");
+    for flavor in [FmtFlavor::NoMath, FmtFlavor::Math] {
+        for tier in FmtTier::all_in_priority_order() {
+            let ini = tier.ini_source(flavor);
+            // Must switch to OT1 during initex and restore TU in \everyjob, and never load native fonts inside .ini
+            assert!(ini.starts_with("\\def\\encodingdefault{OT1}\\normalfont\n"));
+            assert!(ini.contains("\\everyjob\\expandafter{\\the\\everyjob\\def\\encodingdefault{TU}\\normalfont}"));
+            assert!(ini.ends_with("\\dump\n"));
+            assert!(!ini.contains("\\setmainfont"), "native font selection must not be dumped into .fmt");
+            assert!(!ini.contains("\\setmonofont"), "native mono font must not be dumped into .fmt");
+            assert!(!ini.contains("\\setmathfont"), "native math font must not be dumped into .fmt");
+            assert!(!ini.contains("\\usepackage{polyglossia}"), "slow polyglossia must not be used in .fmt");
+            assert!(ini.contains("\\l@russian"), "fast native Russian hyphenation must be in .fmt");
+            assert!(ini.contains("\\special{dvipdfmx:config z 1}"), "fast zlib level 1 must be in .fmt");
+            assert!(!ini.contains("\\onehalfspacing"), "baselineskip-dependent spacing must stay at runtime");
 
-        let rt = tier.runtime_header();
-        assert!(rt.contains("\\setdefaultlanguage{russian}"));
-        assert!(rt.contains("\\setmainfont{Times New Roman}"));
-        assert!(rt.contains("\\onehalfspacing"));
-        assert!(rt.contains("\\setlength{\\abovedisplayskip}{1\\baselineskip}"));
+            let rt = tier.runtime_header(flavor, None);
+            assert!(rt.contains("\\setmainfont{Times New Roman}"));
+            assert!(!rt.contains("\\newfontfamily\\cyrillicfont"), "no redundant OpenType cyrillicfont reloads");
+            assert!(rt.contains("\\onehalfspacing"));
+            assert!(rt.contains("\\setlength{\\abovedisplayskip}{1\\baselineskip}"));
 
-        let smoke = tier.smoke_test_tex();
-        assert!(smoke.contains("\\begin{document}"));
-        assert!(smoke.contains("\\end{document}"));
-        assert!(smoke.contains("\\begin{longtable}"));
-        assert!(smoke.contains("\\begin{Verbatim}"));
+            let smoke = tier.smoke_test_tex(flavor, None);
+            assert!(smoke.contains("\\begin{document}"));
+            assert!(smoke.contains("\\end{document}"));
+            assert!(smoke.contains("\\begin{longtable}"));
+            assert!(smoke.contains("\\begin{Verbatim}"));
+        }
     }
 
-    // Safe tier defers fontspec-dependent packages to runtime; Extended tier precompiles them
-    assert!(FmtTier::Extended.ini_source().contains("\\usepackage{unicode-math}"));
-    assert!(FmtTier::Extended.ini_source().contains("\\usepackage[hidelinks,unicode]{hyperref}"));
-    assert!(!FmtTier::Safe.ini_source().contains("\\usepackage{unicode-math}"));
-    assert!(FmtTier::Safe.runtime_header().contains("\\usepackage{unicode-math}"));
-    assert!(FmtTier::Safe.runtime_header().contains("\\usepackage[hidelinks,unicode]{hyperref}"));
+    // Extended dumps fontspec/unicode-math + hyperref; Fast dumps hyperref; Safe defers both
+    assert!(FmtTier::Extended.ini_source(FmtFlavor::NoMath).contains("\\usepackage{fontspec}"));
+    assert!(!FmtTier::Extended.ini_source(FmtFlavor::NoMath).contains("\\usepackage{unicode-math}"));
+    assert!(FmtTier::Extended.ini_source(FmtFlavor::Math).contains("\\usepackage{unicode-math}"));
+    assert!(FmtTier::Fast.ini_source(FmtFlavor::NoMath).contains("\\usepackage[hidelinks,unicode]{hyperref}"));
+    assert!(!FmtTier::Fast.ini_source(FmtFlavor::NoMath).contains("\\usepackage{fontspec}"));
+    assert!(FmtTier::Fast.runtime_header(FmtFlavor::NoMath, None).contains("\\usepackage{fontspec}"));
+    assert!(!FmtTier::Fast.runtime_header(FmtFlavor::NoMath, None).contains("\\usepackage{unicode-math}"));
+    assert!(FmtTier::Safe.runtime_header(FmtFlavor::Math, None).contains("\\usepackage{unicode-math}"));
+    assert!(FmtTier::Safe.runtime_header(FmtFlavor::Math, None).contains("\\usepackage[hidelinks,unicode]{hyperref}"));
 
-    // Body extraction from full standalone .tex
-    let md_simple = "---\npreset: none\n---\n# ВВЕДЕНИЕ\nПростой абзац.\n";
+    // Direct font path helper rejects missing dirs cleanly
+    assert!(direct_fonts_latex(Path::new("/nonexistent/gostdoc/direct"), false).is_none());
+
+    // Body extraction, multipass detection, and math detection (ignoring Verbatim $HOME and escaped \$)
+    let md_simple = concat!(
+        "---\npreset: none\n---\n",
+        "# ВВЕДЕНИЕ\n",
+        "Простой абзац со стоимостью 100 \\$ и командой:\n\n",
+        "```bash\n",
+        "echo $HOME $USER\n",
+        "```\n",
+    );
     let tex_simple = generate_latex_from_str(md_simple, Path::new(".")).unwrap();
     let body = body_from_full_tex(&tex_simple).expect("must find \\begin{document}");
     assert!(body.starts_with("\\begin{document}\n"));
-    assert!(body.contains("Простой абзац."));
+    assert!(body.contains("Простой абзац"));
     assert!(!tex_needs_multipass(&tex_simple));
+    assert!(!tex_has_math(&tex_simple), "Verbatim $HOME and escaped \\$ must not trigger math mode");
 
-    let md_toc = "---\npreset: none\ntoc: true\n---\n# ВВЕДЕНИЕ\nТекст.\n";
-    let tex_toc = generate_latex_from_str(md_toc, Path::new(".")).unwrap();
-    assert!(tex_needs_multipass(&tex_toc));
+    let md_math = "---\npreset: none\ntoc: true\n---\n# ВВЕДЕНИЕ\nФормула $E = mc^2$.\n";
+    let tex_math = generate_latex_from_str(md_math, Path::new(".")).unwrap();
+    assert!(tex_needs_multipass(&tex_math));
+    assert!(tex_has_math(&tex_math));
 
     assert!(log_requests_rerun("LaTeX Warning: Label(s) may have changed. Rerun to get cross-references right."));
     assert!(log_requests_rerun("Package longtable Warning: Table widths have changed. Rerun LaTeX."));
+    assert!(!log_requests_rerun("Package hyperref Info: Bookmarks ON."));
     assert!(!log_requests_rerun("Output written on document.pdf (3 pages)."));
 }
+
 
