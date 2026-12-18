@@ -866,5 +866,24 @@ fn test_table_col_weights_prevent_narrow_mono_and_header_overflow() {
     assert!(col2_t4_pt >= 54.0, "Table 4 Значение col too narrow for %q%u@%d / Значение: {col2_t4_pt:.1}pt");
 }
 
+#[test]
+fn test_consecutive_equations_guard_nointerlineskip() {
+    let md = concat!(
+        "---\npreset: none\n---\n",
+        "# Ход работы\n",
+        "1. Проверить условие.\n",
+        "2. Применить формулы @eq:euler_thm и @eq:euler_red:\n\n",
+        "$$a^{φ(m)} \\equiv 1\\ (\\text{mod}(m))$$ {#eq:euler_thm}\n\n",
+        "$$a^k = (a^{φ(m)})^q \\cdot a^r \\equiv 1^q \\cdot a^r \\equiv a^r\\ (\\text{mod}(m))$$ {#eq:euler_red}\n",
+    );
+    let tex = generate_latex_from_str(md, Path::new(".")).unwrap();
+    // Never emit bare \nointerlineskip (crashes with "You can't use `\prevdepth' in horizontal mode" after \end{equation})
+    let stripped = tex.replace("\\ifvmode\\nointerlineskip\\fi", "");
+    assert!(!stripped.contains("\\nointerlineskip"), "bare \\nointerlineskip found in: {tex}");
+    assert!(tex.contains("\\ifvmode\\nointerlineskip\\fi"));
+    assert!(tex.contains("\\fi%\n\\sbox{\\gostEqBox}"), "expected % after \\fi between consecutive equations: {tex}");
+}
+
+
 
 

@@ -1303,7 +1303,9 @@ fn render_blocks(
                                    label: Option<&String>,
                                    in_hmode: bool| {
                     if !in_hmode {
-                        dst.push_str("\\nointerlineskip\n");
+                        // A preceding \end{equation} / \] leaves TeX in horizontal mode; guard \nointerlineskip
+                        // because \prevdepth is only valid in vertical mode.
+                        dst.push_str("\\ifvmode\\nointerlineskip\\fi\n");
                     }
                     let lbl_inner = label
                         .map(|l| format!("\\label{{{l}}}\n"))
@@ -1317,12 +1319,14 @@ fn render_blocks(
                     }
                 };
 
+                let eq_count = idx - start_idx + 1;
                 for (eq_i, eq_blk) in blocks[start_idx..=idx].iter().enumerate() {
                     if let Block::Equation {
                         expr, num, label, ..
                     } = eq_blk
                     {
                         let in_hmode = eq_i == 0 && prev_was_attached_para;
+                        let fi_end = if eq_i + 1 < eq_count { "\\fi%\n" } else { "\\fi\n" };
                         let math_body = prepare_latex_math(expr);
                         let lbl_phantom = label
                             .as_ref()
@@ -1353,7 +1357,7 @@ fn render_blocks(
                                  {wrap_box}\
                                  \\else%\n\
                                  {fit_eq}\
-                                 \\fi\n"
+                                 {fi_end}"
                             ));
                         } else if !has_top_level_linebreak(&math_body)
                             && !has_alignment_env(&math_body)
@@ -1382,7 +1386,7 @@ fn render_blocks(
                                      {wrapped_eq}\
                                      \\else%\n\
                                      {single_eq}\
-                                     \\fi\n"
+                                     {fi_end}"
                                 ));
                             } else {
                                 emit_std_eq(
