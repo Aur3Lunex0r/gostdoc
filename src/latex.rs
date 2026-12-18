@@ -815,87 +815,233 @@ fn render_heading_sentence(title: &str, refs: &RefRegistry) -> String {
 }
 
 static VIS_MATH_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"\$[^$\n]+\$").unwrap());
-static VIS_FMT_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"[`*_~]").unwrap());
 static VIS_LINK_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"\[([^\]]+)\]\([^)]+\)").unwrap());
+static VIS_CODE_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"``[^`]+``|`[^`]+`").unwrap());
+static VIS_EMPH_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"\*\*|\*|~~").unwrap());
 static VIS_UNIT_RX: Lazy<Regex> =
     Lazy::new(|| Regex::new(&format!(r"(\d)\s+({RU_UNITS_ALT})")).unwrap());
 
-/// Computes proportional fractional column weights summing to 1.0 so `longtable` always
-/// fills 100% of `\linewidth` without overflowing narrow cells.
-fn compute_table_col_weights(hdr_cells: &[String], parsed_rows: &[Vec<String>]) -> Vec<f64> {
+/// Approximate rendered glyph width in `pt` at 12 pt table font size
+/// (Times New Roman 12 pt for prose, Courier New 12 pt = 7.2 pt/char + safety margin for mono).
+fn table_char_width_pt(ch: char, is_mono: bool) -> f64 {
+    if is_mono {
+        return 7.4;
+    }
+    match ch {
+        ' ' | '\u{00A0}' | '.' | ',' | ':' | ';' | '!' | '\'' | '"' | 'i' | 'l' | 'I' | 'j'
+        | 't' | 'f' | 'r' | '(' | ')' | '[' | ']' | '|' | '/' => 3.8,
+        'Ж' | 'Ш' | 'Щ' | 'Ю' | 'Ы' | 'Ф' | 'М' | 'Д' | 'W' | 'M' | 'ж' | 'ш' | 'щ' | 'ю'
+        | 'ы' | 'ф' | 'м' | 'w' | 'm' | '%' | '@' => 8.0,
+        c if c.is_uppercase() => 7.2,
+        _ => 6.0,
+    }
+}
+
+/// Measures a raw Markdown table cell at 12 pt, returning `(total_pt, min_unbreakable_pt, vis_chars)`.
+/// Preserves `_` and accurately weights inline `` `code` `` spans in Courier New when `allow_mono` is true.
+fn measure_table_cell_pt(raw: &str, allow_mono: bool, is_header: bool) -> (f64, f64, usize) {
+    let s1 = VIS_MATH_RX.replace_all(raw, "XXXX");
+    let s2 = VIS_LINK_RX.replace_all(&s1, "$1");
+
+    // Tokenize into (char, is_mono) keeping underscores intact and stripping only markdown delimiters
+    let mut styled: Vec<(char, bool)> = Vec::with_capacity(s2.len());
+    let mut pos = 0usize;
+    for m in VIS_CODE_RX.find_iter(&s2) {
+        if m.start() > pos {
+            let plain = VIS_EMPH_RX.replace_all(&s2[pos..m.start()], "");
+            let plain = VIS_UNIT_RX.replace_all(&plain, |c: &regex::Captures| {
+                format!("{}{NBSP}{}", &c[1], &c[2])
+            });
+            for ch in plain.chars() {
+                styled.push((ch, false));
+            }
+        }
+        let tok = m.as_str();
+        let inner = if tok.starts_with("``") && tok.ends_with("``") && tok.len() >= 4 {
+            tok[2..tok.len() - 2].trim()
+        } else if tok.len() >= 2 {
+            &tok[1..tok.len() - 1]
+        } else {
+            tok
+        };
+        for ch in inner.chars() {
+            styled.push((ch, allow_mono));
+        }
+        pos = m.end();
+    }
+    if pos < s2.len() {
+        let plain = VIS_EMPH_RX.replace_all(&s2[pos..], "");
+        let plain = VIS_UNIT_RX.replace_all(&plain, |c: &regex::Captures| {
+            format!("{}{NBSP}{}", &c[1], &c[2])
+        });
+        for ch in plain.chars() {
+            styled.push((ch, false));
+        }
+    }
+
+    // Trim leading/trailing regular whitespace
+    let start = styled
+        .iter()
+        .position(|&(c, _)| !(c.is_whitespace() && c != NBSP))
+        .unwrap_or(styled.len());
+    let end = styled
+        .iter()
+        .rposition(|&(c, _)| !(c.is_whitespace() && c != NBSP))
+        .map(|i| i + 1)
+        .unwrap_or(start);
+    let trimmed = &styled[start..end];
+
+    let total_pt: f64 = trimmed
+        .iter()
+        .map(|&(ch, m)| table_char_width_pt(ch, m))
+        .sum();
+    let vis_chars = trimmed.len();
+
+    // Split into whitespace-delimited tokens (preserving NBSP) to find widest unbreakable unit
+    let mut max_tok_pt = 0.0_f64;
+    let mut i = 0usize;
+    while i < trimmed.len() {
+        while i < trimmed.len() && trimmed[i].0.is_whitespace() && trimmed[i].0 != NBSP {
+            i += 1;
+        }
+        let tok_start = i;
+        while i < trimmed.len() && !(trimmed[i].0.is_whitespace() && trimmed[i].0 != NBSP) {
+            i += 1;
+        }
+        let tok = &trimmed[tok_start..i];
+        if tok.is_empty() {
+            continue;
+        }
+
+        let tok_len = tok.len();
+        let all_digits = tok_len >= LONG_NUM_MIN && tok.iter().all(|&(c, _)| c.is_ascii_digit());
+        let has_mono = tok.iter().any(|&(_, m)| m);
+        let has_underscore = tok.iter().any(|&(c, _)| c == '_');
+
+        let eff_tok_pt = if tok_len >= LONG_TOKEN_MIN || all_digits {
+            // escape_latex_breakable_plain inserts \allowbreak{} between every character
+            65.0
+        } else if tok_len >= 12 && has_underscore {
+            // escape_latex_breakable_plain inserts \allowbreak{} after every `_`
+            let mut best_seg = 0.0_f64;
+            let mut cur_seg = 0.0_f64;
+            for &(ch, m) in tok {
+                cur_seg += table_char_width_pt(ch, m);
+                if ch == '_' {
+                    best_seg = best_seg.max(cur_seg);
+                    cur_seg = 0.0;
+                }
+            }
+            best_seg.max(cur_seg).min(115.0)
+        } else {
+            let full_pt: f64 = tok.iter().map(|&(ch, m)| table_char_width_pt(ch, m)).sum();
+            if has_mono {
+                // Monospace tokens cannot be hyphenated by TeX; reserve their full width
+                full_pt.min(130.0)
+            } else if is_header {
+                // Avoid awkward overflow/wrapping inside centered column headers
+                full_pt.min(108.0)
+            } else {
+                // Regular prose words can hyphenate if very long
+                full_pt.min(82.0)
+            }
+        };
+
+        if eff_tok_pt > max_tok_pt {
+            max_tok_pt = eff_tok_pt;
+        }
+    }
+
+    (total_pt, max_tok_pt, vis_chars)
+}
+
+/// Computes physically accurate fractional column weights summing to `0.999` so `longtable`
+/// fills 100% of `\linewidth` while guaranteeing every narrow/monospace column has enough
+/// width in `pt` to fit its headers and unbreakable identifiers without colliding into neighbors.
+pub(crate) fn compute_table_col_weights(
+    hdr_cells: &[String],
+    parsed_rows: &[Vec<String>],
+    in_landscape: bool,
+) -> Vec<f64> {
     let ncols = hdr_cells.len();
     if ncols == 0 {
-        return vec![1.0];
+        return vec![0.999];
     }
 
-    let vis_clean = |s: &str| -> String {
-        let s1 = VIS_MATH_RX.replace_all(s, "XXXX");
-        let s2 = VIS_LINK_RX.replace_all(&s1, "$1");
-        VIS_FMT_RX.replace_all(&s2, "").trim().to_string()
-    };
+    let avail_pt = if in_landscape { 728.0 } else { 467.7 };
+    let tabcolsep_pt = if ncols >= 6 { 3.5 } else { 5.0 };
+    let pad_pt = 2.0 * tabcolsep_pt + 0.5 * ((ncols + 1) as f64) / (ncols as f64);
+    let total_text_pt = (avail_pt - pad_pt * (ncols as f64)).max(40.0 * (ncols as f64));
 
-    let max_unbreakable = |s: &str| -> usize {
-        let nb = VIS_UNIT_RX.replace_all(s, |c: &regex::Captures| format!("{}{NBSP}{}", &c[1], &c[2]));
-        nb.split(' ')
-            .filter(|t| !t.is_empty())
-            .map(|t| {
-                let len = t.chars().count();
-                if len >= LONG_TOKEN_MIN || (len >= LONG_NUM_MIN && t.chars().all(|c| c.is_ascii_digit())) {
-                    12
-                } else {
-                    len
-                }
-            })
-            .max()
-            .unwrap_or(0)
-    };
+    let mut min_pts = Vec::with_capacity(ncols);
+    let mut pref_pts = Vec::with_capacity(ncols);
 
-    let mut raw_weights = Vec::with_capacity(ncols);
     for j in 0..ncols {
-        let hc = vis_clean(&hdr_cells[j]);
-        let hl = hc.chars().count();
-        let h_words: Vec<&str> = hc.split_whitespace().collect();
-        let h_max_w = h_words.iter().map(|w| w.chars().count()).max().unwrap_or(0);
-        let hdr_eff = if h_words.len() > 1 {
-            (h_max_w as f64).max(hl as f64 / 2.2)
+        let norm_hdr = normalize_table_header_cell(&hdr_cells[j]);
+        let (h_total_pt, h_min_pt, h_chars) = measure_table_cell_pt(&norm_hdr, false, true);
+        let h_words = norm_hdr.split_whitespace().count();
+        let hdr_pref = if h_words > 1 {
+            (h_min_pt + 4.0).max(h_total_pt / 1.8)
         } else {
-            hl as f64
+            h_total_pt + 4.0
         };
 
-        let mut b_lens: Vec<usize> = parsed_rows
-            .iter()
-            .filter_map(|r| r.get(j))
-            .map(|c| vis_clean(c).chars().count())
-            .collect();
-        b_lens.sort_unstable();
-        let b_p85 = if b_lens.is_empty() {
-            0
-        } else {
-            let idx = ((b_lens.len() - 1) as f64 * 0.85) as usize;
-            b_lens[idx]
-        };
-        let b_max_tok = parsed_rows
-            .iter()
-            .filter_map(|r| r.get(j))
-            .map(|c| max_unbreakable(&vis_clean(c)))
-            .max()
-            .unwrap_or(0);
-        let body_eff = (b_p85 as f64).max(b_max_tok as f64 * 1.15);
+        let mut b_totals: Vec<f64> = Vec::with_capacity(parsed_rows.len());
+        let mut b_min_pt = 0.0_f64;
+        let mut max_chars = h_chars;
 
-        let col_max = b_lens.last().copied().unwrap_or(0).max(hl);
-        let eff = hdr_eff.max(body_eff).max(4.0);
-        // Narrow index columns like "№" get a compact weight
-        let w = if col_max <= 4 { 1.8 } else { eff.powf(0.8) };
-        raw_weights.push(w);
+        for row in parsed_rows {
+            if let Some(cell) = row.get(j) {
+                let (c_total, c_min, c_chars) = measure_table_cell_pt(cell, true, false);
+                b_totals.push(c_total);
+                b_min_pt = b_min_pt.max(c_min);
+                max_chars = max_chars.max(c_chars);
+            }
+        }
+        b_totals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let b_p85 = if b_totals.is_empty() {
+            0.0
+        } else {
+            let idx = ((b_totals.len() - 1) as f64 * 0.85) as usize;
+            b_totals[idx]
+        };
+
+        let floor_pt = if max_chars <= 4 {
+            // Compact index columns like "№"
+            (h_min_pt + 4.0).max(b_min_pt + 4.0).max(18.0)
+        } else {
+            (h_min_pt + 4.0).max(b_min_pt + 4.0).max(28.0)
+        };
+        let pref_pt = floor_pt.max(hdr_pref).max(b_p85 + 6.0);
+
+        min_pts.push(floor_pt);
+        pref_pts.push(pref_pt);
     }
 
-    let sum: f64 = raw_weights.iter().sum::<f64>().max(1.0);
-    let min_w = (0.045_f64).min(0.8 / (ncols as f64));
-    let mut weights: Vec<f64> = raw_weights
-        .into_iter()
-        .map(|w| (w / sum).max(min_w))
-        .collect();
-    // Re-normalize to 0.9990 so 4-decimal rounding never exceeds 1.0000\linewidth
+    let sum_min: f64 = min_pts.iter().sum();
+    let alloc_text_pts: Vec<f64> = if sum_min <= total_text_pt {
+        let extra = total_text_pt - sum_min;
+        let surplus: Vec<f64> = (0..ncols)
+            .map(|j| (pref_pts[j] - min_pts[j]).max(0.0).powf(0.85))
+            .collect();
+        let sum_surplus: f64 = surplus.iter().sum();
+        if sum_surplus > 1e-6 {
+            (0..ncols)
+                .map(|j| min_pts[j] + extra * (surplus[j] / sum_surplus))
+                .collect()
+        } else {
+            (0..ncols)
+                .map(|j| min_pts[j] + extra / (ncols as f64))
+                .collect()
+        }
+    } else {
+        // Super-dense table: scale minimum floors proportionally to fit the page width
+        let scale = total_text_pt / sum_min.max(1.0);
+        min_pts.iter().map(|&m| (m * scale).max(16.0)).collect()
+    };
+
+    let mut weights: Vec<f64> = alloc_text_pts.iter().map(|&t| t + pad_pt).collect();
+    // Normalize to 0.9990 so 4-decimal rounding never exceeds 1.0000\linewidth
     let w_sum: f64 = weights.iter().sum::<f64>().max(1e-9);
     for w in &mut weights {
         *w = (*w / w_sum) * 0.999;
@@ -1370,7 +1516,7 @@ fn render_blocks(
                     parsed_rows.push(rc);
                 }
 
-                let weights = compute_table_col_weights(&hdr_cells, &parsed_rows);
+                let weights = compute_table_col_weights(&hdr_cells, &parsed_rows, in_landscape);
                 let tabcolsep_pt = if ncols >= 6 { 3.5 } else { 5.0 };
 
                 // Build exact full-width column specification for longtable

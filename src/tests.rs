@@ -801,4 +801,70 @@ fn test_xelatex_fmt_tiers_and_multipass_helpers() {
     assert!(!log_requests_rerun("Output written on document.pdf (3 pages)."));
 }
 
+#[test]
+fn test_table_col_weights_prevent_narrow_mono_and_header_overflow() {
+    use crate::latex::compute_table_col_weights;
+
+    // Real-world Table 1: narrow mono identifier columns next to dense prose columns
+    let hdr1: Vec<String> = [
+        "Групповая роль",
+        "Учетные записи",
+        "Доступные объекты и операции",
+        "Запрещенные операции",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let rows1: Vec<Vec<String>> = vec![
+        vec![
+            "`role_admin`".into(),
+            "`admin_1`, `admin_2`".into(),
+            "`CONNECT`, `TEMP` на БД; `USAGE`, `CREATE` на `public`; `SELECT`, `INSERT`, `UPDATE`, `DELETE` на все таблицы; `EXECUTE` на `register_user`".into(),
+            "Права суперпользователя кластера (`SUPERUSER`), доступ к сторонним базам".into(),
+        ],
+        vec![
+            "`role_user`".into(),
+            "`user_1`, `user_2`".into(),
+            "`CONNECT` на БД; `SELECT` на `Books`, `Genres`, `Authors`, `Books_authors`, `Books_genres`, `Statuses`; `SELECT`, `INSERT` на `Orders`, `Orders_books`".into(),
+            "Доступ к `Employees`, `Contracts`, `Clients`, `Positions`; `UPDATE/DELETE` каталога; `DDL`; вызов `register_user`".into(),
+        ],
+    ];
+    let w1 = compute_table_col_weights(&hdr1, &rows1, false);
+    assert_eq!(w1.len(), 4);
+    let sum1: f64 = w1.iter().sum();
+    assert!((sum1 - 0.999).abs() < 1e-6);
+    // Usable text width in pt = w * 467.7 - 10.625; `role_admin` is ~72 pt, `admin_1,` is ~55 pt
+    let col1_text_pt = w1[0] * 467.7 - 10.625;
+    let col2_text_pt = w1[1] * 467.7 - 10.625;
+    assert!(col1_text_pt >= 74.0, "col1 too narrow for role_admin: {col1_text_pt:.1}pt");
+    assert!(col2_text_pt >= 56.0, "col2 too narrow for admin_1,: {col2_text_pt:.1}pt");
+
+    // Real-world Table 4: "Значение" + `%q%u@%d` must not collide with "Назначение"
+    let hdr4: Vec<String> = ["Параметр", "Значение", "Назначение"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let rows4: Vec<Vec<String>> = vec![
+        vec![
+            "`log_connections`".into(),
+            "`on`".into(),
+            "Регистрация всех попыток подключения (успешных и неуспешных)".into(),
+        ],
+        vec![
+            "`log_disconnections`".into(),
+            "`on`".into(),
+            "Регистрация завершения сеансов и их длительности".into(),
+        ],
+        vec![
+            "`log_line_prefix`".into(),
+            "`%m [%p] %q%u@%d`".into(),
+            "Добавление метки времени, PID, имени пользователя и базы в каждую строку журнала".into(),
+        ],
+    ];
+    let w4 = compute_table_col_weights(&hdr4, &rows4, false);
+    let col2_t4_pt = w4[1] * 467.7 - 10.667;
+    assert!(col2_t4_pt >= 54.0, "Table 4 Значение col too narrow for %q%u@%d / Значение: {col2_t4_pt:.1}pt");
+}
+
+
 
