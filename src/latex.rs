@@ -1785,13 +1785,17 @@ pub fn render_document(
   \def\lg{\operatorname{lg}}%
 }
 
-% GOST 7.32 spacing, indentation & automatic hyphenation in justified prose
+% GOST 7.32 spacing, indentation, hyphenation & widow/orphan control
 \onehalfspacing
 \setlength{\parindent}{1.25cm}
 \setlength{\parskip}{0pt}
 \hyphenpenalty=50
 \exhyphenpenalty=50
 \emergencystretch=1.5em
+\clubpenalty=10000
+\widowpenalty=10000
+\displaywidowpenalty=10000
+\brokenpenalty=500
 
 % Pagination: Arabic bottom-center, no dots
 \pagestyle{fancy}

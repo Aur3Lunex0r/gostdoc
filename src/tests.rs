@@ -700,6 +700,11 @@ fn test_longtable_no_orphan_endfoot_or_stretch_needspace() {
     assert!(!tex.contains(r"\needspace{"), "lowercase \\needspace must be replaced by \\gostNeedspace");
     assert!(tex.contains(r"\newcommand{\gostNeedspace}[1]"));
 
+    // Widow and orphan lines ("висячие строки") are strictly forbidden across page breaks
+    assert!(tex.contains(r"\clubpenalty=10000"));
+    assert!(tex.contains(r"\widowpenalty=10000"));
+    assert!(tex.contains(r"\displaywidowpenalty=10000"));
+
     // Paragraph ending with '.' before uncaptioned code must NOT glue via \nopagebreak[4]
     assert!(tex.contains("SQL-файл.\n\n\\par\\vspace{0.35\\baselineskip}\n"), "got: {tex}");
 
