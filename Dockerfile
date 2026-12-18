@@ -193,7 +193,10 @@ RUN set -eux; \
             "exec \"\$ROOT/lib/ld-linux.so\" --library-path \"\$ROOT/lib\" \"\$ROOT/$target_rel\" \"\$@\"" \
             > "/portable/bin/$tool"; \
         chmod 0755 "/portable/bin/$tool"; \
-    done
+    done; \
+    # xetex prepends SELFAUTOLOC (/portable/libexec/) when spawning xdvipdfmx, so place the wrapper there too
+    cp /portable/bin/xdvipdfmx /portable/libexec/xdvipdfmx; \
+    chmod 0755 /portable/libexec/xdvipdfmx
 
 # Copy static gostdoc binary last so Rust edits reuse the cached TeX bundle layer above
 COPY --from=static-builder /out/gostdoc /portable/bin/gostdoc
