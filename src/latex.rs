@@ -1992,11 +1992,12 @@ pub fn body_from_full_tex(full_tex: &str) -> Option<&str> {
 
 /// Returns true when a cold build (no cached `.aux`/`.toc`) definitely requires at least 2 LaTeX passes.
 pub fn tex_needs_multipass(full_tex: &str) -> bool {
-    full_tex.contains("\\gostToc")
-        || full_tex.contains("\\begin{longtable}")
-        || full_tex.contains("\\hyperref[")
-        || full_tex.contains("\\ref{")
-        || full_tex.contains("\\pageref{")
+    let body = body_from_full_tex(full_tex).unwrap_or(full_tex);
+    body.contains("\\gostToc")
+        || body.contains("\\begin{longtable}")
+        || body.contains("\\hyperref[")
+        || body.contains("\\ref{")
+        || body.contains("\\pageref{")
 }
 
 /// Inspects LaTeX stdout/log for standard warnings indicating another pass is required.
