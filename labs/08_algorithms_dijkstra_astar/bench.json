@@ -1,0 +1,6 @@
+{
+  "grid_100_vertices": 10000,
+  "dijk_100_visited": 7443,
+  "astar_100_visited": 3435,
+  "reduction_pct": 53.8
+}

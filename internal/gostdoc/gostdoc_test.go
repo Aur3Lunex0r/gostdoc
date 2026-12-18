@@ -1,0 +1,589 @@
+package gostdoc
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func bodyOnly(t *testing.T, fullTex string) string {
+	t.Helper()
+	b, ok := BodyFromFullTex(fullTex)
+	if !ok {
+		t.Fatalf("BodyFromFullTex returned ok=false")
+	}
+	return b
+}
+
+func TestTypographyGOST(t *testing.T) {
+	in := `В работе "Тест" (и т. д.) показано -- значение -15000 м и 5000000 Вт, автор И. И. Иванов.`
+	out := PolishGOSTProse(in, true)
+
+	if !strings.Contains(out, "«Тест»") {
+		t.Errorf("expected guillemets «Тест», got: %q", out)
+	}
+	if !strings.Contains(out, "\u00A0– ") && !strings.Contains(out, " – ") {
+		t.Errorf("expected en-dash for --, got: %q", out)
+	}
+	if !strings.Contains(out, "−15\u00A0000\u00A0м") {
+		t.Errorf("expected minus + NBSP thousands + NBSP unit (−15 000 м), got: %q", out)
+	}
+	if !strings.Contains(out, "5\u00A0000\u00A0000\u00A0Вт") {
+		t.Errorf("expected 5 000 000 Вт with NBSP, got: %q", out)
+	}
+	if !strings.Contains(out, "И.\u00A0И.\u00A0Иванов") {
+		t.Errorf("expected initials bound with NBSP, got: %q", out)
+	}
+	if !strings.Contains(out, "В\u00A0работе") {
+		t.Errorf("expected NBSP after preposition В, got: %q", out)
+	}
+}
+
+func TestNormalizeMDDoubleDashesSkipsCodeMathAndFrontmatter(t *testing.T) {
+	md := "---\ntitle: A -- B\n---\nТекст -- тире и `cmd --flag` и $a -- b$.\n\n```bash\npg_dump --clean --if-exists\n```\n"
+	out := NormalizeMDDoubleDashes(md)
+	if !strings.Contains(out, "title: A -- B") {
+		t.Errorf("frontmatter -- should not be modified: %s", out)
+	}
+	if !strings.Contains(out, "Текст – тире") {
+		t.Errorf("prose -- should become en-dash: %s", out)
+	}
+	if !strings.Contains(out, "`cmd --flag`") {
+		t.Errorf("inline code -- should stay intact: %s", out)
+	}
+	if !strings.Contains(out, "pg_dump --clean --if-exists") {
+		t.Errorf("code block -- should stay intact: %s", out)
+	}
+}
+
+func TestObsidianCommentsStrippedCleanly(t *testing.T) {
+	md := `---
+title: Test
+tags:
+  - lab
+  - gost
+---
+
+# ВВЕДЕНИЕ
+
+<!-- TOC -->
+
+Текст %%скрытый инлайн-комментарий%% продолжение.
+
+%%
+Многострочный комментарий Obsidian
+с кодом и таблицами
+%%
+
+<!-- Обычный HTML комментарий должен исчезнуть -->
+
+` + "```python\n" + `x = "%%не трогать в коде%%"
+` + "```\n" + `
+
+<!-- PAGEBREAK -->
+`
+	tex, err := GenerateLatexFromString(md, ".")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(tex, "скрытый инлайн") || strings.Contains(tex, "Многострочный комментарий") {
+		t.Errorf("Obsidian %% comments leaked into LaTeX")
+	}
+	if strings.Contains(tex, "Обычный HTML комментарий") {
+		t.Errorf("HTML comment leaked into LaTeX")
+	}
+	if !strings.Contains(tex, `\gostToc`) {
+		t.Errorf("<!-- TOC --> directive must be preserved")
+	}
+	if !strings.Contains(tex, `\clearpage`) {
+		t.Errorf("<!-- PAGEBREAK --> directive must be preserved")
+	}
+	if !strings.Contains(tex, `%%не трогать в коде%%`) {
+		t.Errorf("%% inside code block must be preserved")
+	}
+}
+
+func TestObsidianInlineFeaturesAndSnakeCase(t *testing.T) {
+	md := `---
+preset: none
+---
+
+# 1 Обзор системы
+
+Проверка snake_case_ident, user_id_1 и **жирный**, __жирный2__, *курсив*, _курсив2_, ***жирный курсив***, ___жк2___.
+
+Также ==выделение==, ~~зачёркнутый текст здесь~~, H<sub>2</sub>O и x<sup>2</sup>, экранирование \*звёзд\* и \_подчёркиваний\_, а ещё встроенная сноска^[Текст встроенной сноски] и обычная[^fn1].
+
+Ссылки: [[#1 Обзор системы]], [[Внешняя заметка|псевдоним ссылки]], [документация](https://example.com).
+
+[^fn1]: Первая строка сноски
+    и продолжение на второй строке.
+`
+	tex, err := GenerateLatexFromString(md, ".")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	body := bodyOnly(t, tex)
+
+	if strings.Contains(body, `\textit{case}`) || strings.Contains(body, `\textit{id}`) {
+		t.Errorf("snake_case triggered italic wrongly:\n%s", body)
+	}
+	if !strings.Contains(body, `snake\_case\_ident`) && !strings.Contains(body, `snake\_\allowbreak{}case\_\allowbreak{}ident`) {
+		t.Errorf("expected snake_case_ident preserved, got:\n%s", body)
+	}
+	for _, want := range []string{
+		`\textbf{жирный}`,
+		`\textbf{жирный2}`,
+		`\textit{курсив}`,
+		`\textit{курсив2}`,
+		`\textbf{\textit{жирный курсив}}`,
+		`\textbf{\textit{жк2}}`,
+		`\textbf{выделение}`,
+		`\gostStrike{зачёркнутый} \gostStrike{текст} \gostStrike{здесь}`,
+		`H\textsubscript{2}O`,
+		`x\textsuperscript{2}`,
+		`\footnote{Текст встроенной сноски}`,
+		`\footnote{Первая строка сноски и продолжение на второй строке.}`,
+		`\hyperref[gost-ref-sec-1]{`,
+		`псевдоним ссылки`,
+		`\href{https://example.com}{документация}`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing expected output %q in body:\n%s", want, body)
+		}
+	}
+}
+
+func TestObsidianCalloutsBlockquotesTaskListsAndHR(t *testing.T) {
+	md := `---
+preset: none
+---
+
+# 1 Проверка блоков
+
+> [!warning] Важное ограничение
+> Первая строка предупреждения.
+> Вторая строка с **выделением**.
+
+> [!tip]-
+> Совет без пользовательского заголовка.
+
+> Обычная цитата из документа.
+
+---
+
+***
+
+- [x] Выполненная задача
+- [ ] Открытая задача
+- Обычный пункт
+`
+	tex, err := GenerateLatexFromString(md, ".")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	body := bodyOnly(t, tex)
+
+	if !strings.Contains(body, `\textbf{Важное ограничение}`) {
+		t.Errorf("missing custom callout title in:\n%s", body)
+	}
+	if !strings.Contains(body, `\textbf{Рекомендация}`) {
+		t.Errorf("missing default Russian callout label for [!tip] in:\n%s", body)
+	}
+	if !strings.Contains(body, `Обычная цитата из~документа.`) && !strings.Contains(body, `Обычная цитата из документа.`) {
+		t.Errorf("missing plain blockquote in:\n%s", body)
+	}
+	if !strings.Contains(body, `\gostTaskChecked`) || !strings.Contains(body, `\gostTaskBox`) {
+		t.Errorf("missing task list checkboxes in:\n%s", body)
+	}
+	if strings.Contains(body, "\n---\n") || strings.Contains(body, "\n***\n") {
+		t.Errorf("horizontal rules should be cleanly omitted, got:\n%s", body)
+	}
+}
+
+func TestObsidianImagesAndWidthHeightParsing(t *testing.T) {
+	if _, hasW, _, hasH := ParseWidthHeightCM("500"); !hasW || hasH {
+		t.Errorf("expected width only for 500, got hasW=%v hasH=%v", hasW, hasH)
+	}
+	if _, hasW, _, hasH := ParseWidthHeightCM("500x300"); !hasW || !hasH {
+		t.Errorf("expected width and height for 500x300, got hasW=%v hasH=%v", hasW, hasH)
+	}
+	if dec := DecodeLocalImageTarget(`<images/my%20chart.png "Заголовок">`); dec != "images/my chart.png" {
+		t.Errorf("unexpected decoded path: %q", dec)
+	}
+
+	blocks := ParseBlocks("![Схема сети|400](net%20map.png)\n")
+	if len(blocks) != 1 || blocks[0].Kind != BlockImage {
+		t.Fatalf("expected 1 BlockImage, got %+v", blocks)
+	}
+	if blocks[0].Caption != "Схема сети" {
+		t.Errorf("expected caption 'Схема сети', got %q", blocks[0].Caption)
+	}
+	if blocks[0].Target != "net map.png" {
+		t.Errorf("expected decoded target 'net map.png', got %q", blocks[0].Target)
+	}
+	if blocks[0].Width != "400" {
+		t.Errorf("expected parsed Width '400', got %q", blocks[0].Width)
+	}
+
+	blocks2 := ParseBlocks("![[diagram.png|600x300]]\n")
+	if len(blocks2) != 1 || blocks2[0].Kind != BlockImage {
+		t.Fatalf("expected 1 BlockImage, got %+v", blocks2)
+	}
+	if blocks2[0].Target != "diagram.png" || blocks2[0].Width != "600x300" {
+		t.Errorf("expected diagram.png with width 600x300, got target=%q width=%q", blocks2[0].Target, blocks2[0].Width)
+	}
+}
+
+func TestObsidianMathEnvironmentsAndHeadingsPDFStrings(t *testing.T) {
+	md := `---
+preset: none
+---
+
+# 1 Криптоанализ $\varphi(n)$ и $x^2 + 1$
+
+$$
+\begin{align*}
+a &= b + c \\
+d &= e \cdot f
+\end{align*}
+$$ {#eq:sys}
+
+$$
+y = x + 1
+$$ {#eq:next}
+`
+	tex, err := GenerateLatexFromString(md, ".")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	body := bodyOnly(t, tex)
+
+	if !strings.Contains(body, `\texorpdfstring{`) {
+		t.Errorf("heading with math must use \\texorpdfstring:\n%s", body)
+	}
+	if !strings.Contains(body, `φ(n)`) {
+		t.Errorf("expected Unicode φ(n) in PDF bookmark string:\n%s", body)
+	}
+	if !strings.Contains(body, `\begin{aligned}`) || strings.Contains(body, `\begin{align*}`) {
+		t.Errorf("align* inside $$ must convert to aligned:\n%s", body)
+	}
+	if strings.Contains(body, "\n\\nointerlineskip") {
+		t.Errorf("bare \\nointerlineskip without \\ifvmode found:\n%s", body)
+	}
+	if !strings.Contains(body, `\ifvmode\nointerlineskip\fi`) {
+		t.Errorf("expected \\ifvmode\\nointerlineskip\\fi in equation output:\n%s", body)
+	}
+}
+
+func TestNegativeNumbersDoNotTriggerMathFlavor(t *testing.T) {
+	md := `---
+preset: none
+---
+
+# ВВЕДЕНИЕ
+
+Температура составила -25 °С, отклонение -0,05 мм.
+`
+	tex, err := GenerateLatexFromString(md, ".")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if TexHasMath(tex) {
+		t.Errorf("plain negative numbers should NOT trigger math flavor!\nBody:\n%s", bodyOnly(t, tex))
+	}
+}
+
+func TestGOST732TablesLongtableAndFloorFirstWeights(t *testing.T) {
+	headers := []string{"Роль", "Учётная запись", "Параметр", "Подробное описание прав доступа в системе"}
+	rows := [][]string{
+		{"`role_admin`", "`admin_1`", "`%q%u@%d`", "Полный административный доступ ко всем таблицам базы данных и резервному копированию."},
+		{"`role_user`", "`user_2`", "`read_only`", "Только чтение витрин и агрегированных отчётов без изменения исходных записей."},
+	}
+	weights := ComputeTableColWeights(headers, rows, false)
+	if len(weights) != 4 {
+		t.Fatalf("expected 4 weights, got %d", len(weights))
+	}
+	if weights[0] < 0.16 {
+		t.Errorf("column 0 too narrow for `role_admin`: %.3f (weights=%v)", weights[0], weights)
+	}
+	if weights[3] <= weights[0] || weights[3] <= weights[1] {
+		t.Errorf("description column should be widest: %v", weights)
+	}
+
+	md := `---
+preset: none
+---
+
+# 1 Результаты
+
+Результаты приведены в @tbl:res:
+
+: сводка параметров ` + "`users`" + `. {#tbl:res}
+| параметр | значение |
+| --- | --- |
+| Строка 1 | Первая строка<br>Вторая строка |
+| Строка 2 | Значение 2 |
+`
+	tex, err := GenerateLatexFromString(md, ".")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	body := bodyOnly(t, tex)
+
+	if !strings.Contains(body, `Сводка параметров users`) {
+		t.Errorf("expected normalized table caption without dot or ttfamily, got:\n%s", body)
+	}
+	if !strings.Contains(body, `{Параметр}`) {
+		t.Errorf("expected capitalized table header, got:\n%s", body)
+	}
+	if !strings.Contains(body, "\\endfoot\n\\hline\n\\endlastfoot") {
+		t.Errorf("expected empty \\endfoot + \\hline\\endlastfoot:\n%s", body)
+	}
+	if !strings.Contains(body, "\\\\*\n\\hline") {
+		t.Errorf("expected \\\\*\\n\\hline between data rows:\n%s", body)
+	}
+	if !strings.Contains(body, `\newline `) {
+		t.Errorf("expected <br> in table cell converted to \\newline:\n%s", body)
+	}
+	if strings.Contains(tex, `\needspace{`) {
+		t.Errorf("must use \\gostNeedspace, never \\needspace")
+	}
+}
+
+func TestCodeListingAndPresetLabAndJSONInterpolation(t *testing.T) {
+	tmpDir := t.TempDir()
+	dataPath := filepath.Join(tmpDir, "metrics.json")
+	if err := os.WriteFile(dataPath, []byte(`{"latency_ms": 12.3456, "rows": 15000}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	md := `---
+preset: lab
+title: Исследование индексов PostgreSQL
+subject: Базы данных
+author: Иванов И. И.
+group: РИ-341003
+data: metrics.json
+---
+
+# ВВЕДЕНИЕ
+
+Средняя задержка составила {{latency_ms:.2f}} мс на {{rows}} строках.
+
+# 1 Реализация
+
+Листинг 1 -- пример SQL-запроса {#lst:sql}
+` + "```sql\n" + `
+
+SELECT id, name
+FROM users
+
+WHERE active = true;
+
+` + "```\n" + `
+
+Примечание: значения усреднены по 10 прогонам.
+
+:::appendix а (Обязательное) Исходный код {#app:code}
+Дополнительный материал.
+:::
+`
+	res, err := CompileMarkdown(md, tmpDir)
+	if err != nil {
+		t.Fatalf("CompileMarkdown failed: %v", err)
+	}
+	if !strings.Contains(res.Tex, "12.35") && !strings.Contains(res.Tex, "12,35") {
+		t.Errorf("expected JSON interpolation 12.35 in output")
+	}
+	if !strings.Contains(res.Tex, "15~000") {
+		t.Errorf("expected thousands grouping on interpolated 15000")
+	}
+	if !strings.Contains(res.Tex, `ОТЧЕТ`) {
+		t.Errorf("expected lab titlepage with ОТЧЕТ")
+	}
+	if !strings.Contains(res.Tex, `fontsize=\linespread{1}\fontsize{12pt}{14pt}\selectfont`) {
+		t.Errorf("expected 12pt single-spaced Verbatim without formatcom=\\setstretch{1}")
+	}
+	if strings.Contains(res.Tex, `formatcom=\setstretch`) || strings.Contains(res.Tex, `breakcollapsespaces`) {
+		t.Errorf("forbidden Verbatim options found in output")
+	}
+	if !strings.Contains(res.Tex, `Иванов И. И.`) && !strings.Contains(res.Tex, `Иванов~И.~И.`) {
+		t.Errorf("expected author fallback rendered as Студент on titlepage")
+	}
+	if !strings.Contains(res.Tex, `Листинг 1 – Пример SQL-запроса`) {
+		t.Errorf("expected clean listing caption without stray dash:\n%s", bodyOnly(t, res.Tex))
+	}
+	body := bodyOnly(t, res.Tex)
+	if !strings.Contains(body, `Примечание – Значения усреднены`) {
+		t.Errorf("expected normalized GOST Примечание – ...:\n%s", body)
+	}
+	if !strings.Contains(body, `ПРИЛОЖЕНИЕ А`) {
+		t.Errorf("expected uppercase appendix letter А:\n%s", body)
+	}
+	vStart := strings.Index(res.Tex, `\begin{Verbatim}`)
+	vEnd := strings.Index(res.Tex, `\end{Verbatim}`)
+	if vStart >= 0 && vEnd > vStart {
+		vBody := res.Tex[vStart:vEnd]
+		if strings.Contains(vBody, "\n\n") {
+			t.Errorf("Verbatim block must not contain empty lines:\n%s", vBody)
+		}
+	}
+}
+
+func TestLinterCatchesGOSTViolations(t *testing.T) {
+	md := `---
+preset: none
+---
+
+# 1 Раздел
+
+Ссылка на несуществующую @fig:missing и формулу @eq:missing.
+
+$$
+a = b + c
+$$
+
+где: $b$ – слагаемое.
+
+а) пункт один;
+ё) запрещённая буква.
+
+:::appendix Ё Запрещённая буква
+Текст.
+:::
+`
+	res, err := CompileMarkdown(md, ".")
+	if err != nil {
+		t.Fatalf("CompileMarkdown failed: %v", err)
+	}
+	s := strings.Join(res.LintWarnings, "\n")
+	for _, want := range []string{"@fig:missing", "[WHERE]", "[LIST]", "[APPENDIX]"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("expected linter warning containing %q, got:\n%s", want, s)
+		}
+	}
+}
+
+func TestVisualAuditPass1Regressions(t *testing.T) {
+	// 1. \gostStrike wraps body in braces so TeX never consumes trailing space after \box0
+	if !strings.Contains(preambleGOSTCoreMacros, `\newcommand{\gostStrike}[1]{{\setbox0=\hbox{#1}\rlap{\raisebox{0.45ex}{\rule{\wd0}{0.5pt}}}\box0}}`) {
+		t.Errorf("expected braced \\gostStrike definition to preserve trailing space")
+	}
+
+	// 2. GOST 7.32 footnote layout: [bottom]{footmisc} without hang, and \@makefntext with 1.25cm first-line indent
+	if strings.Contains(FmtTierFast.IniSource(FmtFlavorNoMath), `[bottom,hang]{footmisc}`) {
+		t.Errorf("IniSource must not use hang option on footmisc")
+	}
+	if !strings.Contains(preambleGOSTCoreMacros, `\renewcommand{\@makefntext}[1]`) {
+		t.Errorf("expected GOST \\@makefntext override in core macros")
+	}
+
+	// 3. Manually space-grouped thousands bound with NBSP (while 4-digit year + 3-digit number is untouched)
+	th := PolishGOSTProse("Таблица содержит 1 000 000 строк и 50 000 записей за 2024 100 раз.", false)
+	if !strings.Contains(th, "1\u00A0000\u00A0000") || !strings.Contains(th, "50\u00A0000") {
+		t.Errorf("expected NBSP-bound thousands, got: %q", th)
+	}
+	if strings.Contains(th, "2024\u00A0100") {
+		t.Errorf("4-digit year must not glue to following 3-digit number: %q", th)
+	}
+
+	// 4. Table header preserves trailing dot on `п. п.`, `тыс.`, etc.
+	if got := normalizeTableHeaderCell("Отклонение от 50 %, п. п."); got != "Отклонение от 50 %, п. п." {
+		t.Errorf("expected preserved 'п. п.', got: %q", got)
+	}
+
+	// 5. Inline code allows clean breaking on long IP ranges and keeps leading `-flag` unsplit
+	ipTex := RenderInline("Диапазон `192.168.10.0–192.168.10.127` и флаг `-pthread`.", nil, true, false, false, false)
+	if !strings.Contains(ipTex, `–\allowbreak{}`) {
+		t.Errorf("expected \\allowbreak{} inside long IP range inline code, got: %s", ipTex)
+	}
+	if !strings.Contains(ipTex, `\mbox{-}pthread`) {
+		t.Errorf("expected unbreakable leading hyphen in `-pthread`, got: %s", ipTex)
+	}
+
+	// 6. Full integration check: NoMath with tables (`\\[5pt]`), work_type + institute, 1. @key: bib,
+	//    :::code wrapping fenced block, listing caption without leading space, TOC followed by prose -> clearpage
+	md := `---
+preset: lab
+work_type: "Лабораторная работа № 9"
+institute: "Институт радиоэлектроники и информационных технологий"
+title: "Проверка вёрстки без формул"
+student: "Петров П. П."
+group: "РИ-341003"
+---
+
+<!-- TOC -->
+
+Текст сразу после оглавления [@pg16] и [@rfc9110].
+
+# 1 Раздел
+
+: Сводка, п. п. {#tbl:s}
+| Показатель | Отклонение, п. п. |
+| --- | ---: |
+| Тест | 1,2 |
+
+:::code
+: Пример на Python {#lst:py}
+` + "```python\n" + `print("ok")
+` + "```\n" + `:::
+
+# СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ
+
+:::bib
+1. @pg16: PostgreSQL 16 Documentation. 2024.
+@rfc9110: RFC 9110 HTTP Semantics. 2022.
+:::
+`
+	res, err := CompileMarkdown(md, ".")
+	if err != nil {
+		t.Fatalf("CompileMarkdown failed: %v", err)
+	}
+	if len(res.LintWarnings) > 0 {
+		t.Errorf("expected 0 lint warnings, got: %v", res.LintWarnings)
+	}
+	if TexHasMath(res.Tex) {
+		t.Errorf("document with table \\[5pt] and no math MUST NOT trigger TexHasMath!")
+	}
+	body := bodyOnly(t, res.Tex)
+	if !strings.Contains(body, "Лабораторная работа № 9") {
+		t.Errorf("work_type missing from titlepage:\n%s", body)
+	}
+	if !strings.Contains(body, "Институт радиоэлектроники и информационных технологий") {
+		t.Errorf("institute missing from titlepage:\n%s", body)
+	}
+	if !strings.Contains(body, `\gostToc`+"\n\n\\clearpage") {
+		t.Errorf("expected \\clearpage after \\gostToc when followed by prose:\n%s", body)
+	}
+	if strings.Contains(body, `\phantomsection\label{gost-ref-lst-`) && strings.Contains(body, `} Листинг`) {
+		t.Errorf("listing caption must not have leading space after \\label:\n%s", body)
+	}
+	if strings.Contains(body, "```python") {
+		t.Errorf(":::code wrapper must unwrap inner fenced code block:\n%s", body)
+	}
+	if !strings.Contains(body, `Листинг 1 – Пример на~Python`) {
+		t.Errorf("expected unwrapped listing caption from :::code:\n%s", body)
+	}
+	if strings.Contains(body, "@pg16:") || strings.Contains(body, "@rfc9110:") {
+		t.Errorf("bibliography key prefix was not stripped:\n%s", body)
+	}
+	if !strings.Contains(body, `[\hyperref[`) {
+		t.Errorf("expected resolved [@pg16] / [@rfc9110] citations:\n%s", body)
+	}
+
+	// 7. Wide aligned display equation gets \resizebox overflow guard
+	eqMD := "---\npreset: none\n---\n\n# 1 Формула\n\n$$\n\\begin{aligned}\nA &= B + C + D + E + F + G + H\n\\end{aligned}\n$$ {#eq:wide}\n"
+	eqTex, err := GenerateLatexFromString(eqMD, ".")
+	if err != nil {
+		t.Fatalf("GenerateLatexFromString failed: %v", err)
+	}
+	if !TexHasMath(eqTex) {
+		t.Errorf("expected TexHasMath=true for equation document")
+	}
+	if !strings.Contains(eqTex, `\resizebox{\dimexpr\linewidth-2.4cm\relax}{!}{\usebox{\gostEqBox}}`) {
+		t.Errorf("expected \\resizebox overflow guard on aligned equation:\n%s", bodyOnly(t, eqTex))
+	}
+}
+

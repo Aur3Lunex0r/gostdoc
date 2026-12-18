@@ -1,0 +1,7 @@
+{
+  "total_items": 200000,
+  "peak_thr_1p1c": 261.4,
+  "peak_thr_4p4c": 468.7,
+  "race_errors_mutex": 0,
+  "race_errors_nomutex": 1428
+}

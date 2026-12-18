@@ -1,0 +1,7 @@
+{
+  "aes_mean_bits": 64.25,
+  "aes_pct": 50.2,
+  "sha_mean_bits": 128.08,
+  "sha_pct": 50.03,
+  "sha_trials": 320
+}

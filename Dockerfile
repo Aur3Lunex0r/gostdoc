@@ -1,37 +1,22 @@
 # syntax=docker/dockerfile:1
 
-# --- Stage 1: Build fully static musl Linux binary (works on any Linux host & inside Docker) ---
-FROM rust:bookworm AS static-builder
+# --- Stage 1: Build fully static Go binary (~2s compile, zero glibc dependency) ---
+FROM golang:1.24-bookworm AS static-builder
 
+ARG TARGETOS=linux
 ARG TARGETARCH
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends musl-tools \
-    && rm -rf /var/lib/apt/lists/*
-RUN case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
-      amd64) echo "x86_64-unknown-linux-musl" > /tmp/musl-target ;; \
-      arm64) echo "aarch64-unknown-linux-musl" > /tmp/musl-target ;; \
-      *) echo "Unsupported architecture: ${TARGETARCH:-unknown}" >&2; exit 1 ;; \
-    esac \
-    && rustup target add "$(cat /tmp/musl-target)"
 
 WORKDIR /src
-COPY Cargo.toml ./
-# Cache crate dependencies separately from application source
-RUN mkdir -p src \
-    && echo "pub fn _dummy() {}" > src/lib.rs \
-    && echo "fn main() {}" > src/main.rs \
-    && cargo build --release --target "$(cat /tmp/musl-target)" \
-    && rm -rf src
+COPY go.mod go.sum ./
+RUN go mod download
 
-COPY src ./src
-RUN TARGET="$(cat /tmp/musl-target)" \
-    && touch src/lib.rs src/main.rs \
-    && cargo test --release --target "$TARGET" \
-    && cargo build --release --target "$TARGET" \
-    && mkdir -p /out \
-    && cp "/src/target/${TARGET}/release/gostdoc" /out/gostdoc
+COPY cmd ./cmd
+COPY internal ./internal
+RUN CGO_ENABLED=0 go test ./... \
+    && CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH:-$(go env GOARCH)}" \
+       go build -trimpath -ldflags="-s -w" -o /out/gostdoc ./cmd/gostdoc
 
-# --- Stage 2: Cached XeLaTeX + GOST fonts base (never rebuilds when only Rust code changes) ---
+# --- Stage 2: Cached XeLaTeX + GOST fonts base (never rebuilds when only Go code changes) ---
 FROM debian:bookworm-slim AS tex-base
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -61,7 +46,7 @@ RUN set -eux; \
         fonts-liberation; \
     rm -rf /var/lib/apt/lists/*
 
-# Optional: custom .ttf/.otf overrides in ./fonts/ (genuine Times New Roman, Courier New & TeX Gyre Termes Math are installed above)
+# Optional: custom .ttf/.otf overrides in ./fonts/
 COPY fonts /usr/local/share/fonts/custom/
 RUN fc-cache -fv \
     && fc-list : family | grep -Fq "Times New Roman" \
@@ -198,7 +183,7 @@ RUN set -eux; \
     cp /portable/bin/xdvipdfmx /portable/libexec/xdvipdfmx; \
     chmod 0755 /portable/libexec/xdvipdfmx
 
-# Copy static gostdoc binary last so Rust edits reuse the cached TeX bundle layer above
+# Copy static Go binary last so Go edits reuse the cached TeX bundle layer above (~2s rebuild!)
 COPY --from=static-builder /out/gostdoc /portable/bin/gostdoc
 RUN chmod 0755 /portable/bin/gostdoc
 
@@ -221,16 +206,3 @@ RUN set -eux; \
     test -s /tmp/check_math.pdf; \
     rm -rf /tmp/check_nomath.md /tmp/check_nomath.pdf /tmp/check_math.md /tmp/check_math.pdf /tmp/check-cache /portable/aux /portable/fmt/*.skip; \
     chmod -R a+rX /portable
-
-# --- Stage 5: Optional `--docker` container-per-run runtime image ---
-FROM tex-base AS runtime
-
-COPY --from=static-builder /out/gostdoc /usr/local/bin/gostdoc
-
-RUN mkdir -p /opt/gostdoc-cache \
-    && GOSTDOC_CACHE_DIR=/opt/gostdoc-cache /usr/local/bin/gostdoc warmup || true \
-    && chmod -R a+rX /opt/gostdoc-cache
-ENV GOSTDOC_SYSTEM_FMT_DIR=/opt/gostdoc-cache/fmt
-
-WORKDIR /work
-ENTRYPOINT ["/usr/local/bin/gostdoc"]

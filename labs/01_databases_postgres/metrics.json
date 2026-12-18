@@ -1,0 +1,8 @@
+{
+  "clients_count": 50000,
+  "orders_count": 500000,
+  "seq_scan_ms": 204.32,
+  "btree_scan_ms": 0.89,
+  "composite_scan_ms": 0.36,
+  "speedup_factor": 567.6
+}

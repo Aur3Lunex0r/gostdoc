@@ -1,8 +1,14 @@
-target/
+.git/
+labs/
+public/
+node_modules/
+dist/
+.dev-server.mjs
+package.json
+metadata.json
 *.pdf
 *.tex
 *.aux
 *.log
 *.toc
 *.out
-.git/
