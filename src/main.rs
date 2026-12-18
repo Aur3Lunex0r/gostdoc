@@ -1,13 +1,22 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{self, Command, Output};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gostdoc::generate_latex_from_file;
+use gostdoc::latex::{body_from_full_tex, log_requests_rerun, tex_needs_multipass, FmtTier};
 use gostdoc::lint::lint_markdown_file;
 use gostdoc::typography::normalize_md_double_dashes;
+
+#[cfg(windows)]
+const KPATHSEA_SEP: &str = ";";
+#[cfg(not(windows))]
+const KPATHSEA_SEP: &str = ":";
+
+const AUX_CACHE_FILES: &[&str] = &["document.aux", "document.toc", "document.out"];
 
 #[derive(Parser)]
 #[command(
@@ -41,6 +50,13 @@ impl LatexEngine {
             LatexEngine::Lualatex => "lualatex",
         }
     }
+
+    fn draft_arg(self) -> &'static str {
+        match self {
+            LatexEngine::Xelatex => "-no-pdf",
+            LatexEngine::Lualatex => "-draftmode",
+        }
+    }
 }
 
 struct TempDirGuard(PathBuf);
@@ -49,6 +65,14 @@ impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[derive(Clone, Debug)]
+struct CachedFmt {
+    name: String,
+    dir: PathBuf,
+    tier: FmtTier,
+    writable: bool,
 }
 
 #[derive(Args, Clone, Default)]
@@ -69,9 +93,17 @@ struct BuildOpts {
     #[arg(long, value_enum, default_value_t = LatexEngine::Xelatex)]
     engine: LatexEngine,
 
-    /// Количество проходов LaTeX (по умолчанию 2 — для оглавления и ссылок)
+    /// Максимальное количество проходов LaTeX (по умолчанию 2 — для оглавления и ссылок)
     #[arg(long, default_value_t = 2)]
     passes: u8,
+
+    /// Отключить предкомпилированный формат преамбулы (.fmt)
+    #[arg(long)]
+    no_fmt: bool,
+
+    /// Отключить кэширование .aux/.toc между повторными сборками
+    #[arg(long)]
+    no_cache: bool,
 }
 
 #[derive(Subcommand)]
@@ -98,6 +130,326 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Прогреть (или очистить) кэш предкомпилированной преамбулы XeLaTeX (.fmt)
+    Warmup {
+        /// Очистить кэш .fmt и .aux перед выходом
+        #[arg(long)]
+        clear: bool,
+    },
+}
+
+fn fnv1a64_hex(data: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in data {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn user_cache_root() -> PathBuf {
+    if let Ok(v) = env::var("GOSTDOC_CACHE_DIR") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(v) = env::var("XDG_CACHE_HOME") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("gostdoc");
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join(".cache").join("gostdoc");
+        }
+    }
+    env::temp_dir().join("gostdoc-cache")
+}
+
+fn system_fmt_dir() -> Option<PathBuf> {
+    if let Ok(v) = env::var("GOSTDOC_SYSTEM_FMT_DIR") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    let default_sys = PathBuf::from("/opt/gostdoc-cache/fmt");
+    if default_sys.is_dir() {
+        return Some(default_sys);
+    }
+    None
+}
+
+fn xelatex_version_sig() -> Option<String> {
+    let out = Command::new("xelatex").arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let first_line = text.lines().next().unwrap_or("").trim().to_string();
+    if first_line.is_empty() {
+        None
+    } else {
+        Some(first_line)
+    }
+}
+
+fn fmt_key_for_tier(engine_sig: &str, tier: FmtTier) -> String {
+    let mut payload = String::new();
+    payload.push_str(engine_sig);
+    payload.push('\n');
+    payload.push_str(tier.id());
+    payload.push('\n');
+    payload.push_str(&tier.ini_source());
+    payload.push('\n');
+    payload.push_str(&tier.runtime_header());
+    format!("gostdoc-{}-{}", tier.id(), fnv1a64_hex(payload.as_bytes()))
+}
+
+fn build_texformats_env(dir: &Path) -> OsString {
+    let mut texformats = OsString::from(dir);
+    texformats.push(KPATHSEA_SEP);
+    if let Some(existing) = env::var_os("TEXFORMATS") {
+        texformats.push(existing);
+    }
+    texformats
+}
+
+fn try_build_fmt_tier(fmt_dir: &Path, fmt_name: &str, tier: FmtTier) -> bool {
+    if fs::create_dir_all(fmt_dir).is_err() {
+        return false;
+    }
+
+    let pid = process::id();
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_dir = fmt_dir.join(format!(".tmp-fmt-{pid}-{ts}"));
+    if fs::create_dir_all(&tmp_dir).is_err() {
+        return false;
+    }
+    let _guard = TempDirGuard(tmp_dir.clone());
+
+    let ini_path = tmp_dir.join("preamble.tex");
+    if fs::write(&ini_path, tier.ini_source()).is_err() {
+        return false;
+    }
+
+    let init_out = Command::new("xelatex")
+        .current_dir(&tmp_dir)
+        .arg("-ini")
+        .arg("-no-shell-escape")
+        .arg("-interaction=nonstopmode")
+        .arg("-halt-on-error")
+        .arg(format!("-jobname={fmt_name}"))
+        .arg("&xelatex")
+        .arg("preamble.tex")
+        .output();
+
+    let built_fmt = tmp_dir.join(format!("{fmt_name}.fmt"));
+    let init_ok = matches!(init_out, Ok(ref o) if o.status.success()) && built_fmt.is_file();
+    if !init_ok {
+        return false;
+    }
+
+    // Smoke-test the freshly dumped format on Cyrillic, math, headings, longtable, Verbatim, hyperref.
+    let smoke_path = tmp_dir.join("smoke.tex");
+    if fs::write(&smoke_path, tier.smoke_test_tex()).is_err() {
+        return false;
+    }
+    let smoke_out = Command::new("xelatex")
+        .current_dir(&tmp_dir)
+        .env("TEXFORMATS", build_texformats_env(&tmp_dir))
+        .arg("-no-shell-escape")
+        .arg("-interaction=nonstopmode")
+        .arg("-halt-on-error")
+        .arg("-no-pdf")
+        .arg(format!("-fmt={fmt_name}"))
+        .arg("smoke.tex")
+        .output();
+
+    let smoke_ok = matches!(smoke_out, Ok(ref o) if o.status.success());
+    if !smoke_ok {
+        return false;
+    }
+
+    let target_fmt = fmt_dir.join(format!("{fmt_name}.fmt"));
+    if fs::rename(&built_fmt, &target_fmt).is_err() {
+        if fs::copy(&built_fmt, &target_fmt).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn ensure_xelatex_fmt(verbose: bool) -> Option<CachedFmt> {
+    let engine_sig = xelatex_version_sig()?;
+    let user_fmt_dir = user_cache_root().join("fmt");
+    let sys_fmt_dir = system_fmt_dir();
+
+    // 1. Fast path: check already-built format in user cache or read-only system cache
+    for tier in [FmtTier::Extended, FmtTier::Safe] {
+        let name = fmt_key_for_tier(&engine_sig, tier);
+        let user_path = user_fmt_dir.join(format!("{name}.fmt"));
+        if user_path.is_file() {
+            return Some(CachedFmt {
+                name,
+                dir: user_fmt_dir,
+                tier,
+                writable: true,
+            });
+        }
+        if let Some(ref sys_dir) = sys_fmt_dir {
+            let sys_path = sys_dir.join(format!("{name}.fmt"));
+            if sys_path.is_file() {
+                return Some(CachedFmt {
+                    name,
+                    dir: sys_dir.clone(),
+                    tier,
+                    writable: false,
+                });
+            }
+        }
+    }
+
+    // 2. Slow path (runs once per TeX Live / gostdoc version): build and verify .fmt
+    for tier in [FmtTier::Extended, FmtTier::Safe] {
+        let name = fmt_key_for_tier(&engine_sig, tier);
+        let skip_marker = user_fmt_dir.join(format!("{name}.skip"));
+        if skip_marker.is_file() {
+            continue;
+        }
+        if verbose {
+            eprintln!("Подготовка кэша XeLaTeX ({})...", tier.id());
+        }
+        if try_build_fmt_tier(&user_fmt_dir, &name, tier) {
+            return Some(CachedFmt {
+                name,
+                dir: user_fmt_dir,
+                tier,
+                writable: true,
+            });
+        }
+        let _ = fs::create_dir_all(&user_fmt_dir);
+        let _ = fs::write(&skip_marker, b"skip\n");
+    }
+
+    None
+}
+
+fn aux_cache_dir_for(md_path: &Path) -> PathBuf {
+    let key = fnv1a64_hex(md_path.to_string_lossy().as_bytes());
+    user_cache_root().join("aux").join(key)
+}
+
+fn seed_aux_from_cache(aux_dir: &Path, work_dir: &Path) -> bool {
+    if !aux_dir.is_dir() {
+        return false;
+    }
+    let mut copied_any = false;
+    for name in AUX_CACHE_FILES {
+        let src = aux_dir.join(name);
+        if src.is_file() {
+            if fs::copy(&src, work_dir.join(name)).is_ok() {
+                copied_any = true;
+            }
+        }
+    }
+    copied_any
+}
+
+fn save_aux_to_cache(work_dir: &Path, aux_dir: &Path) {
+    if fs::create_dir_all(aux_dir).is_err() {
+        return;
+    }
+    for name in AUX_CACHE_FILES {
+        let src = work_dir.join(name);
+        let dst = aux_dir.join(name);
+        if src.is_file() {
+            let _ = fs::copy(&src, &dst);
+        } else {
+            let _ = fs::remove_file(&dst);
+        }
+    }
+}
+
+fn clear_work_aux(work_dir: &Path) {
+    for name in AUX_CACHE_FILES {
+        let _ = fs::remove_file(work_dir.join(name));
+    }
+}
+
+fn snapshot_aux_state(work_dir: &Path) -> Vec<Option<Vec<u8>>> {
+    AUX_CACHE_FILES
+        .iter()
+        .map(|name| fs::read(work_dir.join(name)).ok())
+        .collect()
+}
+
+fn is_format_error(stdout: &str, stderr: &str) -> bool {
+    let combined_check = |s: &str| {
+        s.contains("Fatal format file error")
+            || s.contains("I'm stymied")
+            || s.contains("I can't find the format file")
+            || s.contains("Cannot find the format file")
+    };
+    combined_check(stdout) || combined_check(stderr)
+}
+
+fn run_latex_pass(
+    engine: LatexEngine,
+    work_dir: &Path,
+    tex_file: &Path,
+    fmt: Option<&CachedFmt>,
+    draft: bool,
+) -> std::io::Result<Output> {
+    let mut cmd = Command::new(engine.bin_name());
+    if let Some(f) = fmt {
+        cmd.env("TEXFORMATS", build_texformats_env(&f.dir));
+        cmd.arg(format!("-fmt={}", f.name));
+    }
+    cmd.arg("-no-shell-escape")
+        .arg("-interaction=nonstopmode")
+        .arg("-halt-on-error");
+    if draft {
+        cmd.arg(engine.draft_arg());
+    }
+    cmd.arg("-output-directory").arg(work_dir).arg(tex_file);
+    cmd.output()
+}
+
+fn print_latex_failure(
+    engine_bin: &str,
+    pass: u8,
+    passes: u8,
+    out: &Output,
+    tex_code: &str,
+    out_pdf: &Path,
+    keep_tex: bool,
+) {
+    let last_stdout = String::from_utf8_lossy(&out.stdout);
+    let last_stderr = String::from_utf8_lossy(&out.stderr);
+    eprintln!("ERROR: {engine_bin} failed on pass {pass}/{passes}:");
+    let log_lines: Vec<&str> = last_stdout.lines().collect();
+    let start = log_lines.len().saturating_sub(40);
+    for ln in &log_lines[start..] {
+        eprintln!("  {ln}");
+    }
+    if !last_stderr.trim().is_empty() {
+        eprintln!("{last_stderr}");
+    }
+    if !keep_tex {
+        let debug_tex = out_pdf.with_extension("tex");
+        let _ = fs::write(&debug_tex, tex_code);
+        eprintln!("Сохранён отладочный файл: {}", debug_tex.display());
+    }
 }
 
 fn compile_pdf(input: &Path, opts: &BuildOpts) -> i32 {
@@ -157,6 +509,13 @@ fn compile_pdf(input: &Path, opts: &BuildOpts) -> i32 {
         }
     };
 
+    if opts.keep_tex {
+        let kept_tex = out_pdf.with_extension("tex");
+        if let Err(e) = fs::write(&kept_tex, &tex_code) {
+            eprintln!("WARNING: Не удалось сохранить '{}': {e}", kept_tex.display());
+        }
+    }
+
     // Build inside an isolated temporary directory so .aux/.log/.toc/.out never pollute the workspace
     let pid = process::id();
     let ts = SystemTime::now()
@@ -177,66 +536,142 @@ fn compile_pdf(input: &Path, opts: &BuildOpts) -> i32 {
     let tmp_tex = work_dir.join("document.tex");
     let tmp_pdf = work_dir.join("document.pdf");
 
-    if let Err(e) = fs::write(&tmp_tex, &tex_code) {
+    // Prepare precompiled XeLaTeX format (.fmt) when enabled
+    let mut active_fmt: Option<CachedFmt> = if opts.engine == LatexEngine::Xelatex && !opts.no_fmt {
+        ensure_xelatex_fmt(false)
+    } else {
+        None
+    };
+
+    let write_compile_tex = |fmt_opt: Option<&CachedFmt>| -> std::io::Result<()> {
+        if let Some(fmt) = fmt_opt {
+            if let Some(body) = body_from_full_tex(&tex_code) {
+                let mut fast_tex = fmt.tier.runtime_header();
+                fast_tex.push('\n');
+                fast_tex.push_str(body);
+                return fs::write(&tmp_tex, fast_tex);
+            }
+        }
+        fs::write(&tmp_tex, &tex_code)
+    };
+
+    if let Err(e) = write_compile_tex(active_fmt.as_ref()) {
         eprintln!("ERROR: Не удалось записать '{}': {e}", tmp_tex.display());
         return 1;
     }
 
-    if opts.keep_tex {
-        let kept_tex = out_pdf.with_extension("tex");
-        if let Err(e) = fs::write(&kept_tex, &tex_code) {
-            eprintln!("WARNING: Не удалось сохранить '{}': {e}", kept_tex.display());
-        }
-    }
+    let aux_dir = aux_cache_dir_for(&md_path);
+    let mut seeded_from_cache = if !opts.no_cache {
+        seed_aux_from_cache(&aux_dir, &work_dir)
+    } else {
+        false
+    };
 
     let engine_bin = opts.engine.bin_name();
     let passes = opts.passes.max(1);
+    let static_multipass = tex_needs_multipass(&tex_code);
 
-    for pass in 1..=passes {
-        let output = Command::new(engine_bin)
-            .arg("-no-shell-escape")
-            .arg("-interaction=nonstopmode")
-            .arg("-halt-on-error")
-            .arg("-output-directory")
-            .arg(&work_dir)
-            .arg(&tmp_tex)
-            .output();
+    let mut pass: u8 = 1;
+    let mut retried_clean_aux = false;
+    let mut retried_without_fmt = false;
+
+    while pass <= passes {
+        let is_final = pass == passes;
+        // Skip heavy xdvipdfmx PDF/image encoding on intermediate cold passes
+        let use_draft = !is_final && !seeded_from_cache && static_multipass;
+        let pre_aux = if !use_draft && !is_final {
+            Some(snapshot_aux_state(&work_dir))
+        } else {
+            None
+        };
+
+        let output = run_latex_pass(
+            opts.engine,
+            &work_dir,
+            &tmp_tex,
+            active_fmt.as_ref(),
+            use_draft,
+        );
 
         match output {
             Ok(out) => {
+                let stdout_str = String::from_utf8_lossy(&out.stdout);
+                let stderr_str = String::from_utf8_lossy(&out.stderr);
+
                 if !out.status.success() {
-                    let last_stdout = String::from_utf8_lossy(&out.stdout);
-                    let last_stderr = String::from_utf8_lossy(&out.stderr);
-                    eprintln!("ERROR: {engine_bin} failed on pass {pass}/{passes}:");
-                    // Print the last 40 lines of LaTeX log for clear diagnostics
-                    let log_lines: Vec<&str> = last_stdout.lines().collect();
-                    let start = log_lines.len().saturating_sub(40);
-                    for ln in &log_lines[start..] {
-                        eprintln!("  {ln}");
+                    // Self-heal 1: stale/incompatible .fmt -> remove and transparently compile full .tex
+                    if active_fmt.is_some()
+                        && !retried_without_fmt
+                        && is_format_error(&stdout_str, &stderr_str)
+                    {
+                        if let Some(ref f) = active_fmt {
+                            if f.writable {
+                                let _ = fs::remove_file(f.dir.join(format!("{}.fmt", f.name)));
+                            }
+                        }
+                        active_fmt = None;
+                        retried_without_fmt = true;
+                        if let Err(e) = write_compile_tex(None) {
+                            eprintln!("ERROR: Не удалось записать '{}': {e}", tmp_tex.display());
+                            return 1;
+                        }
+                        clear_work_aux(&work_dir);
+                        seeded_from_cache = false;
+                        pass = 1;
+                        continue;
                     }
-                    if !last_stderr.trim().is_empty() {
-                        eprintln!("{last_stderr}");
+
+                    // Self-heal 2: stale cached .aux/.toc caused a pass-1 error -> wipe and retry clean
+                    if seeded_from_cache && !retried_clean_aux {
+                        retried_clean_aux = true;
+                        seeded_from_cache = false;
+                        clear_work_aux(&work_dir);
+                        let _ = fs::remove_dir_all(&aux_dir);
+                        pass = 1;
+                        continue;
                     }
-                    if !opts.keep_tex {
-                        let debug_tex = out_pdf.with_extension("tex");
-                        let _ = fs::write(&debug_tex, &tex_code);
-                        eprintln!("Сохранён отладочный файл: {}", debug_tex.display());
-                    }
+
+                    print_latex_failure(
+                        engine_bin,
+                        pass,
+                        passes,
+                        &out,
+                        &tex_code,
+                        &out_pdf,
+                        opts.keep_tex,
+                    );
                     return out.status.code().unwrap_or(1);
+                }
+
+                // Early exit when a non-draft pass produced PDF and .aux/.toc are completely converged
+                if let Some(before) = pre_aux {
+                    let after = snapshot_aux_state(&work_dir);
+                    if before == after && !log_requests_rerun(&stdout_str) && tmp_pdf.is_file() {
+                        break;
+                    }
+                    // If .aux/.toc did change on pass 1 and we still have >= 2 passes left,
+                    // treat subsequent passes as converging cold passes.
+                    seeded_from_cache = false;
                 }
             }
             Err(e) => {
                 eprintln!(
-                    "ERROR: Не удалось запустить '{engine_bin}': {e}. Убедитесь, что XeLaTeX установлен или используйте Docker-образ gostdoc."
+                    "ERROR: Не удалось запустить '{engine_bin}': {e}. Установите texlive-xetex (или запустите `bash install.sh`)."
                 );
                 return 127;
             }
         }
+
+        pass += 1;
     }
 
     if !tmp_pdf.is_file() {
         eprintln!("ERROR: {engine_bin} завершился без создания PDF.");
         return 1;
+    }
+
+    if !opts.no_cache {
+        save_aux_to_cache(&work_dir, &aux_dir);
     }
 
     if let Err(e) = fs::copy(&tmp_pdf, &out_pdf) {
@@ -249,6 +684,43 @@ fn compile_pdf(input: &Path, opts: &BuildOpts) -> i32 {
 
     println!("PDF OK: {}", out_pdf.display());
     0
+}
+
+fn run_warmup(clear: bool) -> i32 {
+    let root = user_cache_root();
+    if clear {
+        if root.exists() {
+            if let Err(e) = fs::remove_dir_all(&root) {
+                eprintln!("ERROR: Не удалось очистить кэш '{}': {e}", root.display());
+                return 1;
+            }
+            println!("CACHE CLEARED: {}", root.display());
+        } else {
+            println!("CACHE EMPTY: {}", root.display());
+        }
+        return 0;
+    }
+
+    let started = Instant::now();
+    match ensure_xelatex_fmt(true) {
+        Some(fmt) => {
+            let ms = started.elapsed().as_millis();
+            println!(
+                "FMT OK: {} (tier={}, {} ms, {})",
+                fmt.name,
+                fmt.tier.id(),
+                ms,
+                fmt.dir.display()
+            );
+            0
+        }
+        None => {
+            eprintln!(
+                "WARNING: Не удалось создать предкомпилированный .fmt для XeLaTeX (сборка PDF продолжит работать в обычном режиме)."
+            );
+            1
+        }
+    }
 }
 
 fn emit_tex(input: &Path, output: Option<&Path>) -> i32 {
@@ -341,11 +813,14 @@ fn main() {
         Some(Commands::Tex { input, output }) => emit_tex(&input, output.as_deref()),
         Some(Commands::Lint { input }) => run_lint(&input),
         Some(Commands::Run { script, args }) => run_script(&script, &args),
+        Some(Commands::Warmup { clear }) => run_warmup(clear),
         None => {
             if let Some(input) = cli.input {
                 compile_pdf(&input, &cli.build_opts)
             } else {
-                eprintln!("Использование: gostdoc <report.md> [-o out.pdf] [--keep-tex] [--no-lint]");
+                eprintln!(
+                    "Использование: gostdoc <report.md> [-o out.pdf] [--keep-tex] [--no-lint] [--no-fmt] [--no-cache]"
+                );
                 eprintln!("См. `gostdoc --help` для всех подкоманд.");
                 2
             }
@@ -360,12 +835,22 @@ mod cli_tests {
 
     #[test]
     fn test_cli_direct_and_subcommands() {
-        let c1 = Cli::try_parse_from(["gostdoc", "report.md", "-o", "out.pdf", "--keep-tex"])
-            .expect("direct build args should parse");
+        let c1 = Cli::try_parse_from([
+            "gostdoc",
+            "report.md",
+            "-o",
+            "out.pdf",
+            "--keep-tex",
+            "--no-fmt",
+            "--no-cache",
+        ])
+        .expect("direct build args should parse");
         assert!(c1.command.is_none());
         assert_eq!(c1.input, Some(PathBuf::from("report.md")));
         assert_eq!(c1.build_opts.output, Some(PathBuf::from("out.pdf")));
         assert!(c1.build_opts.keep_tex);
+        assert!(c1.build_opts.no_fmt);
+        assert!(c1.build_opts.no_cache);
 
         let c2 = Cli::try_parse_from(["gostdoc", "build", "report.md", "--no-lint"])
             .expect("build subcommand should parse");
@@ -397,5 +882,12 @@ mod cli_tests {
             Cli::try_parse_from(["gostdoc", "report.md", "--engine", "/bin/sh"]).is_err(),
             "arbitrary executable must be rejected by --engine allowlist"
         );
+
+        let c7 = Cli::try_parse_from(["gostdoc", "warmup"]).expect("warmup should parse");
+        assert!(matches!(c7.command, Some(Commands::Warmup { clear: false })));
+
+        let c8 = Cli::try_parse_from(["gostdoc", "warmup", "--clear"])
+            .expect("warmup --clear should parse");
+        assert!(matches!(c8.command, Some(Commands::Warmup { clear: true })));
     }
 }

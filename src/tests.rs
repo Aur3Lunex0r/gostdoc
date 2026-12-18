@@ -720,3 +720,57 @@ fn test_longtable_no_orphan_endfoot_or_stretch_needspace() {
     assert!(tex.contains("Имя пользователя \\\\*\n\\hline\n"), "got: {tex}");
     assert!(tex.contains("Выходной файл \\\\\n\\end{longtable}"), "got: {tex}");
 }
+
+#[test]
+fn test_xelatex_fmt_tiers_and_multipass_helpers() {
+    use crate::latex::{body_from_full_tex, log_requests_rerun, tex_needs_multipass, FmtTier};
+
+    for tier in [FmtTier::Extended, FmtTier::Safe] {
+        let ini = tier.ini_source();
+        // Must switch to OT1 during initex and restore TU in \everyjob, and never load native fonts inside .ini
+        assert!(ini.starts_with("\\def\\encodingdefault{OT1}\\normalfont\n"));
+        assert!(ini.contains("\\everyjob\\expandafter{\\the\\everyjob\\def\\encodingdefault{TU}\\normalfont}"));
+        assert!(ini.ends_with("\\dump\n"));
+        assert!(!ini.contains("\\setmainfont"), "native font selection must not be dumped into .fmt");
+        assert!(!ini.contains("\\setmonofont"), "native mono font must not be dumped into .fmt");
+        assert!(!ini.contains("\\setmathfont"), "native math font must not be dumped into .fmt");
+        assert!(!ini.contains("\\setdefaultlanguage"), "language hook must stay at runtime");
+        assert!(!ini.contains("\\onehalfspacing"), "baselineskip-dependent spacing must stay at runtime");
+
+        let rt = tier.runtime_header();
+        assert!(rt.contains("\\setdefaultlanguage{russian}"));
+        assert!(rt.contains("\\setmainfont{Times New Roman}"));
+        assert!(rt.contains("\\onehalfspacing"));
+        assert!(rt.contains("\\setlength{\\abovedisplayskip}{1\\baselineskip}"));
+
+        let smoke = tier.smoke_test_tex();
+        assert!(smoke.contains("\\begin{document}"));
+        assert!(smoke.contains("\\end{document}"));
+        assert!(smoke.contains("\\begin{longtable}"));
+        assert!(smoke.contains("\\begin{Verbatim}"));
+    }
+
+    // Safe tier defers fontspec-dependent packages to runtime; Extended tier precompiles them
+    assert!(FmtTier::Extended.ini_source().contains("\\usepackage{unicode-math}"));
+    assert!(FmtTier::Extended.ini_source().contains("\\usepackage[hidelinks,unicode]{hyperref}"));
+    assert!(!FmtTier::Safe.ini_source().contains("\\usepackage{unicode-math}"));
+    assert!(FmtTier::Safe.runtime_header().contains("\\usepackage{unicode-math}"));
+    assert!(FmtTier::Safe.runtime_header().contains("\\usepackage[hidelinks,unicode]{hyperref}"));
+
+    // Body extraction from full standalone .tex
+    let md_simple = "---\npreset: none\n---\n# ВВЕДЕНИЕ\nПростой абзац.\n";
+    let tex_simple = generate_latex_from_str(md_simple, Path::new(".")).unwrap();
+    let body = body_from_full_tex(&tex_simple).expect("must find \\begin{document}");
+    assert!(body.starts_with("\\begin{document}\n"));
+    assert!(body.contains("Простой абзац."));
+    assert!(!tex_needs_multipass(&tex_simple));
+
+    let md_toc = "---\npreset: none\ntoc: true\n---\n# ВВЕДЕНИЕ\nТекст.\n";
+    let tex_toc = generate_latex_from_str(md_toc, Path::new(".")).unwrap();
+    assert!(tex_needs_multipass(&tex_toc));
+
+    assert!(log_requests_rerun("LaTeX Warning: Label(s) may have changed. Rerun to get cross-references right."));
+    assert!(log_requests_rerun("Package longtable Warning: Table widths have changed. Rerun LaTeX."));
+    assert!(!log_requests_rerun("Output written on document.pdf (3 pages)."));
+}
+

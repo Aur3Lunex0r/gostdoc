@@ -1700,31 +1700,7 @@ fn build_titlepage_latex(meta: &Frontmatter) -> String {
     )
 }
 
-/// Renders the full XeLaTeX document compliant with GOST 7.32–2017.
-pub fn render_document(
-    meta: &Frontmatter,
-    blocks: &[Block],
-    refs: &RefRegistry,
-    md_dir: &Path,
-    has_tp: bool,
-) -> Result<String> {
-    let mut bib_emitted = refs.has_bib_heading;
-    let body_tex = render_blocks(blocks, refs, md_dir, false, &mut bib_emitted)?;
-    let tp_tex = if has_tp {
-        build_titlepage_latex(meta)
-    } else {
-        String::new()
-    };
-
-    let preamble = r#"\documentclass[a4paper,14pt]{extarticle}
-\usepackage[left=30mm,right=15mm,top=20mm,bottom=20mm]{geometry}
-\usepackage{amsmath}
-\usepackage{unicode-math}
-\usepackage{polyglossia}
-\setdefaultlanguage{russian}
-\setotherlanguage{english}
-
-\IfFontExistsTF{Times New Roman}{%
+const PREAMBLE_FONTS: &str = r#"\IfFontExistsTF{Times New Roman}{%
   \setmainfont{Times New Roman}%
   \newfontfamily\cyrillicfont{Times New Roman}%
   \newfontfamily\cyrillicfontsf{Times New Roman}%
@@ -1746,25 +1722,9 @@ pub fn render_document(
   \IfFontExistsTF{TeX Gyre Termes Math}{%
     \setmathfont{TeX Gyre Termes Math}%
   }{}%
-}
+}"#;
 
-\usepackage{icomma}
-\usepackage{seqsplit}
-\usepackage{setspace}
-\usepackage{indentfirst}
-\usepackage{fancyhdr}
-\usepackage{graphicx}
-\usepackage{longtable}
-\usepackage{array}
-\usepackage{calc}
-\usepackage{pdflscape}
-\usepackage{fvextra}
-\usepackage{needspace}
-\usepackage{tocloft}
-\usepackage[bottom,hang]{footmisc}
-\usepackage[hidelinks,unicode]{hyperref}
-
-% Reusable measurement box for GOST 7.32 auto-wrapping equations & RSA numbers
+const PREAMBLE_GOST_MACROS: &str = r#"% Reusable measurement box for GOST 7.32 auto-wrapping equations & RSA numbers
 \newsavebox{\gostEqBox}
 
 % Russian GOST math operators (compatible with both Obsidian \operatorname{...} and Russian TeX macros)
@@ -1785,8 +1745,7 @@ pub fn render_document(
   \def\lg{\operatorname{lg}}%
 }
 
-% GOST 7.32 spacing, indentation, hyphenation & widow/orphan control
-\onehalfspacing
+% GOST 7.32 indentation, hyphenation & widow/orphan control
 \setlength{\parindent}{1.25cm}
 \setlength{\parskip}{0pt}
 \hyphenpenalty=50
@@ -1889,16 +1848,221 @@ pub fn render_document(
   \phantomsection#1%
   {\raggedright\normalsize\setstretch{1}\hyphenpenalty=10000\exhyphenpenalty=10000\hspace*{1.25cm}\textbf{#2}\par}%
   \nopagebreak[4]\vspace{0.25\baselineskip}\nopagebreak[4]%
-}
+}"#;
+
+const PREAMBLE_SPACING: &str = r#"\onehalfspacing
 
 % Equation spacing (GOST 7.32-2017 p. 6.8.1: at least one free line above and below display formulas)
 \setlength{\abovedisplayskip}{1\baselineskip}
 \setlength{\belowdisplayskip}{1\baselineskip}
 \setlength{\abovedisplayshortskip}{0.75\baselineskip}
-\setlength{\belowdisplayshortskip}{0.75\baselineskip}
+\setlength{\belowdisplayshortskip}{0.75\baselineskip}"#;
 
-\begin{document}
-"#;
+/// Precompiled XeLaTeX format tiers.
+/// - `Extended`: precompiles almost the entire preamble (including `unicode-math`, `polyglossia`, `hyperref`),
+///   deferring only system OpenType font selection and `\setdefaultlanguage` to runtime.
+/// - `Safe`: fallback for TeX Live versions where `fontspec`/`unicode-math` forbids `\dump`; precompiles
+///   `extarticle`, `geometry`, `amsmath`, `fvextra`, `longtable`, `tocloft`, `footmisc`, `fancyhdr`, and all GOST macros.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FmtTier {
+    Extended,
+    Safe,
+}
+
+impl FmtTier {
+    pub fn id(self) -> &'static str {
+        match self {
+            FmtTier::Extended => "ext",
+            FmtTier::Safe => "safe",
+        }
+    }
+
+    /// Returns the `xelatex -ini` initialization source ending with `\dump`.
+    pub fn ini_source(self) -> String {
+        match self {
+            FmtTier::Extended => format!(
+                "\\def\\encodingdefault{{OT1}}\\normalfont\n\
+                 \\everyjob\\expandafter{{\\the\\everyjob\\def\\encodingdefault{{TU}}\\normalfont}}\n\
+                 \\documentclass[a4paper,14pt]{{extarticle}}\n\
+                 \\usepackage[left=30mm,right=15mm,top=20mm,bottom=20mm]{{geometry}}\n\
+                 \\usepackage{{amsmath}}\n\
+                 \\usepackage{{unicode-math}}\n\
+                 \\def\\encodingdefault{{OT1}}\n\
+                 \\usepackage{{polyglossia}}\n\
+                 \\def\\encodingdefault{{OT1}}\n\
+                 \\usepackage{{icomma}}\n\
+                 \\usepackage{{seqsplit}}\n\
+                 \\usepackage{{setspace}}\n\
+                 \\usepackage{{indentfirst}}\n\
+                 \\usepackage{{fancyhdr}}\n\
+                 \\usepackage{{graphicx}}\n\
+                 \\usepackage{{longtable}}\n\
+                 \\usepackage{{array}}\n\
+                 \\usepackage{{calc}}\n\
+                 \\usepackage{{pdflscape}}\n\
+                 \\usepackage{{fvextra}}\n\
+                 \\usepackage{{needspace}}\n\
+                 \\usepackage{{tocloft}}\n\
+                 \\usepackage[bottom,hang]{{footmisc}}\n\
+                 \\usepackage[hidelinks,unicode]{{hyperref}}\n\
+                 \n\
+                 {PREAMBLE_GOST_MACROS}\n\
+                 \\dump\n"
+            ),
+            FmtTier::Safe => format!(
+                "\\def\\encodingdefault{{OT1}}\\normalfont\n\
+                 \\everyjob\\expandafter{{\\the\\everyjob\\def\\encodingdefault{{TU}}\\normalfont}}\n\
+                 \\documentclass[a4paper,14pt]{{extarticle}}\n\
+                 \\usepackage[left=30mm,right=15mm,top=20mm,bottom=20mm]{{geometry}}\n\
+                 \\usepackage{{amsmath}}\n\
+                 \\usepackage{{seqsplit}}\n\
+                 \\usepackage{{setspace}}\n\
+                 \\usepackage{{indentfirst}}\n\
+                 \\usepackage{{fancyhdr}}\n\
+                 \\usepackage{{graphicx}}\n\
+                 \\usepackage{{longtable}}\n\
+                 \\usepackage{{array}}\n\
+                 \\usepackage{{calc}}\n\
+                 \\usepackage{{pdflscape}}\n\
+                 \\usepackage{{fvextra}}\n\
+                 \\usepackage{{needspace}}\n\
+                 \\usepackage{{tocloft}}\n\
+                 \\usepackage[bottom,hang]{{footmisc}}\n\
+                 \n\
+                 {PREAMBLE_GOST_MACROS}\n\
+                 \\dump\n"
+            ),
+        }
+    }
+
+    /// Returns the lightweight runtime header prepended right before `\begin{document}` when using this `.fmt`.
+    pub fn runtime_header(self) -> String {
+        match self {
+            FmtTier::Extended => format!(
+                "\\setdefaultlanguage{{russian}}\n\
+                 \\setotherlanguage{{english}}\n\
+                 {PREAMBLE_FONTS}\n\
+                 {PREAMBLE_SPACING}\n"
+            ),
+            FmtTier::Safe => format!(
+                "\\usepackage{{unicode-math}}\n\
+                 \\usepackage{{polyglossia}}\n\
+                 \\setdefaultlanguage{{russian}}\n\
+                 \\setotherlanguage{{english}}\n\
+                 {PREAMBLE_FONTS}\n\
+                 \\usepackage{{icomma}}\n\
+                 \\usepackage[hidelinks,unicode]{{hyperref}}\n\
+                 {PREAMBLE_SPACING}\n"
+            ),
+        }
+    }
+
+    /// Minimal self-contained smoke test verifying Cyrillic, math, headings, tables, verbatim, and hyperref.
+    pub fn smoke_test_tex(self) -> String {
+        format!(
+            "{}\n\
+             \\begin{{document}}\n\
+             \\gostHOneNum{{\\label{{gost-smoke-1}}}}{{1 Проверка формата}}\n\
+             Кириллица и формула $E = mc^2$ со ссылкой на \\hyperref[gost-smoke-1]{{раздел 1}}.\n\
+             \\begin{{longtable}}{{|p{{4cm}}|p{{4cm}}|}}\n\
+             \\hline\n\
+             Ключ & Значение \\\\\n\
+             \\hline\n\
+             \\endfirsthead\n\
+             \\endfoot\n\
+             \\hline\n\
+             \\endlastfoot\n\
+             a & 1 \\\\\n\
+             \\end{{longtable}}\n\
+             \\begin{{Verbatim}}[fontsize=\\linespread{{1}}\\fontsize{{12pt}}{{14pt}}\\selectfont]\n\
+             echo ok\n\
+             \\end{{Verbatim}}\n\
+             \\end{{document}}\n",
+            self.runtime_header()
+        )
+    }
+}
+
+/// Extracts `\begin{document}...\end{document}` from a full rendered `.tex` string for `.fmt` execution.
+pub fn body_from_full_tex(full_tex: &str) -> Option<&str> {
+    let marker = "\n\\begin{document}\n";
+    let idx = full_tex.find(marker)?;
+    Some(&full_tex[idx + 1..])
+}
+
+/// Returns true when a cold build (no cached `.aux`/`.toc`) definitely requires at least 2 LaTeX passes.
+pub fn tex_needs_multipass(full_tex: &str) -> bool {
+    full_tex.contains("\\gostToc")
+        || full_tex.contains("\\begin{longtable}")
+        || full_tex.contains("\\hyperref[")
+        || full_tex.contains("\\ref{")
+        || full_tex.contains("\\pageref{")
+}
+
+/// Inspects LaTeX stdout/log for standard warnings indicating another pass is required.
+pub fn log_requests_rerun(log_text: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "Rerun to get",
+        "Label(s) may have changed",
+        "Table widths have changed",
+        "Rerun LaTeX",
+        "Rerun to make",
+        "Please rerun",
+        "has changed.\n",
+        "Bookmark",
+    ];
+    MARKERS.iter().any(|m| log_text.contains(m))
+}
+
+/// Renders the full XeLaTeX document compliant with GOST 7.32–2017.
+pub fn render_document(
+    meta: &Frontmatter,
+    blocks: &[Block],
+    refs: &RefRegistry,
+    md_dir: &Path,
+    has_tp: bool,
+) -> Result<String> {
+    let mut bib_emitted = refs.has_bib_heading;
+    let body_tex = render_blocks(blocks, refs, md_dir, false, &mut bib_emitted)?;
+    let tp_tex = if has_tp {
+        build_titlepage_latex(meta)
+    } else {
+        String::new()
+    };
+
+    let preamble = format!(
+        "\\documentclass[a4paper,14pt]{{extarticle}}\n\
+         \\usepackage[left=30mm,right=15mm,top=20mm,bottom=20mm]{{geometry}}\n\
+         \\usepackage{{amsmath}}\n\
+         \\usepackage{{unicode-math}}\n\
+         \\usepackage{{polyglossia}}\n\
+         \\setdefaultlanguage{{russian}}\n\
+         \\setotherlanguage{{english}}\n\
+         \n\
+         {PREAMBLE_FONTS}\n\
+         \n\
+         \\usepackage{{icomma}}\n\
+         \\usepackage{{seqsplit}}\n\
+         \\usepackage{{setspace}}\n\
+         \\usepackage{{indentfirst}}\n\
+         \\usepackage{{fancyhdr}}\n\
+         \\usepackage{{graphicx}}\n\
+         \\usepackage{{longtable}}\n\
+         \\usepackage{{array}}\n\
+         \\usepackage{{calc}}\n\
+         \\usepackage{{pdflscape}}\n\
+         \\usepackage{{fvextra}}\n\
+         \\usepackage{{needspace}}\n\
+         \\usepackage{{tocloft}}\n\
+         \\usepackage[bottom,hang]{{footmisc}}\n\
+         \\usepackage[hidelinks,unicode]{{hyperref}}\n\
+         \n\
+         {PREAMBLE_GOST_MACROS}\n\
+         \n\
+         {PREAMBLE_SPACING}\n\
+         \n\
+         \\begin{{document}}\n"
+    );
 
     Ok(format!("{preamble}\n{tp_tex}{body_tex}\\end{{document}}\n"))
 }
