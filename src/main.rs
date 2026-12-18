@@ -598,6 +598,37 @@ fn is_format_error(stdout: &str, stderr: &str) -> bool {
     combined_check(stdout) || combined_check(stderr)
 }
 
+fn shell_single_quote(p: &Path) -> String {
+    p.to_string_lossy().replace('\'', "'\\''")
+}
+
+/// Builds an explicit `-output-driver` command for XeLaTeX so `xdvipdfmx` runs directly via the
+/// bundled `ld-linux.so` + `lib/` with fast `-z 1` compression (never falling back to an unwrapped
+/// ELF binary or host glibc).
+fn portable_xdvipdfmx_driver(runtime_dir: Option<&Path>) -> Option<String> {
+    let rt = runtime_dir?;
+    let ld = rt.join("lib").join("ld-linux.so");
+    let lib_dir = rt.join("lib");
+    let xdv_new = rt.join("libexec").join("xdv").join("xdvipdfmx");
+    let xdv_old = rt.join("libexec").join("xdvipdfmx");
+    let xdv = if xdv_new.is_file() {
+        xdv_new
+    } else if xdv_old.is_file() {
+        xdv_old
+    } else {
+        return None;
+    };
+    if !ld.is_file() {
+        return None;
+    }
+    Some(format!(
+        "'{}' --library-path '{}' '{}' -q -E -z 1",
+        shell_single_quote(&ld),
+        shell_single_quote(&lib_dir),
+        shell_single_quote(&xdv),
+    ))
+}
+
 fn run_latex_pass(
     engine: LatexEngine,
     runtime_dir: Option<&Path>,
@@ -616,6 +647,10 @@ fn run_latex_pass(
         .arg("-halt-on-error");
     if draft {
         cmd.arg(engine.draft_arg());
+    } else if engine == LatexEngine::Xelatex {
+        if let Some(driver) = portable_xdvipdfmx_driver(runtime_dir) {
+            cmd.arg(format!("-output-driver={driver}"));
+        }
     }
     cmd.arg("-output-directory").arg(work_dir).arg(tex_file);
     cmd.output()

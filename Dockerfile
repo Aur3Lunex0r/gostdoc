@@ -72,15 +72,16 @@ RUN fc-cache -fv \
 FROM tex-base AS portable-builder
 
 RUN set -eux; \
-    mkdir -p /portable/bin /portable/libexec /portable/lib /portable/fonts/ttf \
+    mkdir -p /portable/bin /portable/libexec /portable/libexec/xdv /portable/lib /portable/fonts/ttf \
              /portable/texmf/web2c /portable/texmf/texmf-local /portable/fmt; \
     cp -L /usr/bin/xetex /portable/libexec/xetex; \
     ln -sf xetex /portable/libexec/xelatex; \
-    cp -L /usr/bin/xdvipdfmx /portable/libexec/xdvipdfmx; \
+    # Keep raw xdvipdfmx out of /portable/libexec so xetex never auto-executes it via SELFAUTOLOC without ld-linux.so
+    cp -L /usr/bin/xdvipdfmx /portable/libexec/xdv/xdvipdfmx; \
     cp -L /usr/bin/kpsewhich /portable/libexec/kpsewhich; \
     cp -L /usr/bin/fc-cache /portable/libexec/fc-cache; \
     cp -L /usr/bin/fc-list /portable/libexec/fc-list; \
-    chmod 0755 /portable/libexec/xetex /portable/libexec/xdvipdfmx \
+    chmod 0755 /portable/libexec/xetex /portable/libexec/xdv/xdvipdfmx \
                /portable/libexec/kpsewhich /portable/libexec/fc-cache /portable/libexec/fc-list; \
     \
     # Bundle dynamic linker and all required shared libraries (zero host library/glibc dependency)
@@ -177,6 +178,8 @@ RUN set -eux; \
     \
     # Generate relocatable POSIX wrappers invoking bundled ld-linux.so (used by xdvipdfmx & CLI tools)
     for tool in xelatex xdvipdfmx kpsewhich fc-cache fc-list; do \
+        target_rel="libexec/$tool"; \
+        if [ "$tool" = "xdvipdfmx" ]; then target_rel="libexec/xdv/xdvipdfmx"; fi; \
         printf '%s\n' \
             '#!/bin/sh' \
             'ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"' \
@@ -187,7 +190,7 @@ RUN set -eux; \
             'export FONTCONFIG_FILE="$ROOT/fonts/fonts.conf"' \
             'export FONTCONFIG_PATH="$ROOT/fonts"' \
             'export HOME="${HOME:-/tmp}"' \
-            "exec \"\$ROOT/lib/ld-linux.so\" --library-path \"\$ROOT/lib\" \"\$ROOT/libexec/$tool\" \"\$@\"" \
+            "exec \"\$ROOT/lib/ld-linux.so\" --library-path \"\$ROOT/lib\" \"\$ROOT/$target_rel\" \"\$@\"" \
             > "/portable/bin/$tool"; \
         chmod 0755 "/portable/bin/$tool"; \
     done

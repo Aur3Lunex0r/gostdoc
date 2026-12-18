@@ -1901,14 +1901,12 @@ impl FmtFlavor {
 }
 
 /// Precompiled XeLaTeX format tiers (tried from fastest to most conservative):
-/// - `Extended`: precompiles ALL packages (including `fontspec` or `unicode-math` + `hyperref`),
-///   deferring only font file selection and `\onehalfspacing` to runtime.
-/// - `Fast`: precompiles everything including `hyperref` and `\l@russian`, deferring only
-///   `fontspec` (or `unicode-math` + `icomma`) and font files to runtime.
-/// - `Safe`: fallback for TeX Live builds where `hyperref` must also load after `fontspec`.
+/// - `Fast`: precompiles `expl3`, `xparse`, `geometry[xetex]`, `hyperref[pdfpagelabels=false]`,
+///   `bookmark`, `\l@russian`, and all GOST macros (deferring only `fontspec`/`unicode-math` + fonts,
+///   since XeTeX forbids `\dump` with native OpenType fonts).
+/// - `Safe`: conservative fallback deferring `expl3`/`xparse`/`hyperref`/`bookmark` to runtime.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum FmtTier {
-    Extended,
     Fast,
     Safe,
 }
@@ -1916,14 +1914,13 @@ pub enum FmtTier {
 impl FmtTier {
     pub fn id(self) -> &'static str {
         match self {
-            FmtTier::Extended => "ext",
             FmtTier::Fast => "fast",
             FmtTier::Safe => "safe",
         }
     }
 
-    pub fn all_in_priority_order() -> [FmtTier; 3] {
-        [FmtTier::Extended, FmtTier::Fast, FmtTier::Safe]
+    pub fn all_in_priority_order() -> [FmtTier; 2] {
+        [FmtTier::Fast, FmtTier::Safe]
     }
 }
 
@@ -1990,27 +1987,17 @@ impl FmtTier {
     pub fn ini_source(self, flavor: FmtFlavor) -> String {
         let mut s = String::new();
         s.push_str("\\def\\encodingdefault{OT1}\\normalfont\n");
-        s.push_str(
-            "\\everyjob\\expandafter{\\the\\everyjob\\def\\encodingdefault{TU}\\normalfont}\n",
-        );
+        // Restore TU encoding at runtime without calling \normalfont (avoids loading Latin Modern before \setmainfont)
+        s.push_str("\\everyjob\\expandafter{\\the\\everyjob\\def\\encodingdefault{TU}}\n");
         s.push_str("\\documentclass[a4paper,14pt]{extarticle}\n");
-        s.push_str("\\usepackage[left=30mm,right=15mm,top=20mm,bottom=20mm]{geometry}\n");
+        s.push_str("\\usepackage[xetex,left=30mm,right=15mm,top=20mm,bottom=20mm]{geometry}\n");
 
+        if self == FmtTier::Fast {
+            s.push_str("\\usepackage{expl3}\n");
+            s.push_str("\\usepackage{xparse}\n");
+        }
         if flavor == FmtFlavor::Math {
             s.push_str("\\usepackage{amsmath}\n");
-        }
-        if self == FmtTier::Extended {
-            match flavor {
-                FmtFlavor::Math => {
-                    s.push_str("\\usepackage{unicode-math}\n");
-                    s.push_str("\\def\\encodingdefault{OT1}\n");
-                    s.push_str("\\usepackage{icomma}\n");
-                }
-                FmtFlavor::NoMath => {
-                    s.push_str("\\usepackage{fontspec}\n");
-                    s.push_str("\\def\\encodingdefault{OT1}\n");
-                }
-            }
         }
 
         s.push_str("\\usepackage{seqsplit}\n");
@@ -2027,8 +2014,9 @@ impl FmtTier {
         s.push_str("\\usepackage{tocloft}\n");
         s.push_str("\\usepackage[bottom,hang]{footmisc}\n");
 
-        if self != FmtTier::Safe {
-            s.push_str("\\usepackage[hidelinks,unicode]{hyperref}\n");
+        if self == FmtTier::Fast {
+            s.push_str("\\usepackage[hidelinks,unicode,pdfpagelabels=false]{hyperref}\n");
+            s.push_str("\\IfFileExists{bookmark.sty}{\\usepackage{bookmark}}{}\n");
         }
 
         s.push('\n');
@@ -2052,12 +2040,10 @@ impl FmtTier {
         let with_math = flavor == FmtFlavor::Math;
         let mut s = String::new();
 
-        if self != FmtTier::Extended {
-            if with_math {
-                s.push_str("\\usepackage{unicode-math}\n");
-            } else {
-                s.push_str("\\usepackage{fontspec}\n");
-            }
+        if with_math {
+            s.push_str("\\usepackage{unicode-math}\n");
+        } else {
+            s.push_str("\\usepackage[no-config]{fontspec}\n");
         }
 
         if let Some(direct) = direct_fonts_dir.and_then(|d| direct_fonts_latex(d, with_math)) {
@@ -2071,11 +2057,12 @@ impl FmtTier {
             }
         }
 
-        if self != FmtTier::Extended && with_math {
+        if with_math {
             s.push_str("\\usepackage{icomma}\n");
         }
         if self == FmtTier::Safe {
-            s.push_str("\\usepackage[hidelinks,unicode]{hyperref}\n");
+            s.push_str("\\usepackage[hidelinks,unicode,pdfpagelabels=false]{hyperref}\n");
+            s.push_str("\\IfFileExists{bookmark.sty}{\\usepackage{bookmark}}{}\n");
         }
 
         s.push_str(PREAMBLE_SPACING);

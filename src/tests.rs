@@ -731,9 +731,9 @@ fn test_xelatex_fmt_tiers_and_multipass_helpers() {
     for flavor in [FmtFlavor::NoMath, FmtFlavor::Math] {
         for tier in FmtTier::all_in_priority_order() {
             let ini = tier.ini_source(flavor);
-            // Must switch to OT1 during initex and restore TU in \everyjob, and never load native fonts inside .ini
+            // Must switch to OT1 during initex and restore TU in \everyjob (without triggering Latin Modern), and never load native fonts inside .ini
             assert!(ini.starts_with("\\def\\encodingdefault{OT1}\\normalfont\n"));
-            assert!(ini.contains("\\everyjob\\expandafter{\\the\\everyjob\\def\\encodingdefault{TU}\\normalfont}"));
+            assert!(ini.contains("\\everyjob\\expandafter{\\the\\everyjob\\def\\encodingdefault{TU}}"));
             assert!(ini.ends_with("\\dump\n"));
             assert!(!ini.contains("\\setmainfont"), "native font selection must not be dumped into .fmt");
             assert!(!ini.contains("\\setmonofont"), "native mono font must not be dumped into .fmt");
@@ -757,16 +757,19 @@ fn test_xelatex_fmt_tiers_and_multipass_helpers() {
         }
     }
 
-    // Extended dumps fontspec/unicode-math + hyperref; Fast dumps hyperref; Safe defers both
-    assert!(FmtTier::Extended.ini_source(FmtFlavor::NoMath).contains("\\usepackage{fontspec}"));
-    assert!(!FmtTier::Extended.ini_source(FmtFlavor::NoMath).contains("\\usepackage{unicode-math}"));
-    assert!(FmtTier::Extended.ini_source(FmtFlavor::Math).contains("\\usepackage{unicode-math}"));
-    assert!(FmtTier::Fast.ini_source(FmtFlavor::NoMath).contains("\\usepackage[hidelinks,unicode]{hyperref}"));
-    assert!(!FmtTier::Fast.ini_source(FmtFlavor::NoMath).contains("\\usepackage{fontspec}"));
-    assert!(FmtTier::Fast.runtime_header(FmtFlavor::NoMath, None).contains("\\usepackage{fontspec}"));
+    // Fast dumps expl3/xparse/hyperref(pdfpagelabels=false)/bookmark; Safe defers them to runtime
+    let fast_nomath_ini = FmtTier::Fast.ini_source(FmtFlavor::NoMath);
+    assert!(fast_nomath_ini.contains("\\usepackage{expl3}"));
+    assert!(fast_nomath_ini.contains("\\usepackage{xparse}"));
+    assert!(fast_nomath_ini.contains("\\usepackage[hidelinks,unicode,pdfpagelabels=false]{hyperref}"));
+    assert!(fast_nomath_ini.contains("bookmark.sty"));
+    assert!(!fast_nomath_ini.contains("\\usepackage{fontspec}"));
+    assert!(!fast_nomath_ini.contains("\\usepackage{amsmath}"));
+    assert!(FmtTier::Fast.ini_source(FmtFlavor::Math).contains("\\usepackage{amsmath}"));
+    assert!(FmtTier::Fast.runtime_header(FmtFlavor::NoMath, None).contains("\\usepackage[no-config]{fontspec}"));
     assert!(!FmtTier::Fast.runtime_header(FmtFlavor::NoMath, None).contains("\\usepackage{unicode-math}"));
     assert!(FmtTier::Safe.runtime_header(FmtFlavor::Math, None).contains("\\usepackage{unicode-math}"));
-    assert!(FmtTier::Safe.runtime_header(FmtFlavor::Math, None).contains("\\usepackage[hidelinks,unicode]{hyperref}"));
+    assert!(FmtTier::Safe.runtime_header(FmtFlavor::Math, None).contains("\\usepackage[hidelinks,unicode,pdfpagelabels=false]{hyperref}"));
 
     // Direct font path helper rejects missing dirs cleanly
     assert!(direct_fonts_latex(Path::new("/nonexistent/gostdoc/direct"), false).is_none());
