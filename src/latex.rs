@@ -4,8 +4,8 @@ use std::path::Path;
 
 use crate::frontmatter::Frontmatter;
 use crate::math::{
-    contains_long_number, has_alignment_env, has_top_level_linebreak, prepare_latex_math,
-    render_breakable_math, split_gost_display_equation,
+    contains_long_number, has_alignment_env, has_top_level_linebreak, math_to_pdf_string,
+    prepare_latex_math, render_breakable_math, split_gost_display_equation,
 };
 use crate::parser::{
     find_obsidian_image, get_image_size_cm, parse_alignments, parse_width_cm, split_md_row, Block,
@@ -652,6 +652,7 @@ pub fn render_inline(
         bind_preps,
         true,
         true,
+        false,
     )
 }
 
@@ -664,6 +665,7 @@ fn render_inline_opts(
     bind_preps: bool,
     allow_mono: bool,
     allow_emphasis: bool,
+    pdf_bookmark_safe: bool,
 ) -> String {
     let text = if do_polish {
         normalize_quotes_across_inline(raw_text)
@@ -701,11 +703,18 @@ fn render_inline_opts(
                 parts.push_str(&inner);
             }
         } else if tok.starts_with('$') && tok.ends_with('$') && tok.len() >= 2 {
-            parts.push_str(&render_breakable_math(&tok[1..tok.len() - 1]));
+            let raw_math = &tok[1..tok.len() - 1];
+            let tex_math = render_breakable_math(raw_math);
+            if pdf_bookmark_safe {
+                let pdf_math = math_to_pdf_string(raw_math);
+                parts.push_str(&format!(r"\texorpdfstring{{{tex_math}}}{{{pdf_math}}}"));
+            } else {
+                parts.push_str(&tex_math);
+            }
         } else if tok.starts_with("[^") && tok.ends_with(']') {
             let fn_id = &tok[2..tok.len() - 1];
             if let Some(fn_text) = refs.and_then(|r| r.footnotes.get(fn_id)) {
-                let body = render_inline_opts(fn_text, refs, do_polish, false, true, false, true, true);
+                let body = render_inline_opts(fn_text, refs, do_polish, false, true, false, true, true, false);
                 parts.push_str(&format!(r"\footnote{{{body}}}"));
             } else {
                 parts.push_str(&escape_latex_text(tok));
@@ -721,6 +730,7 @@ fn render_inline_opts(
                     bind_preps,
                     allow_mono,
                     allow_emphasis,
+                    pdf_bookmark_safe,
                 );
                 let raw_url = &caps[2];
                 if is_safe_href_url(raw_url) {
@@ -742,6 +752,7 @@ fn render_inline_opts(
                 bind_preps,
                 allow_mono,
                 allow_emphasis,
+                pdf_bookmark_safe,
             );
             if allow_emphasis {
                 parts.push_str(&format!(r"\textbf{{{inner}}}"));
@@ -758,6 +769,7 @@ fn render_inline_opts(
                 bind_preps,
                 allow_mono,
                 allow_emphasis,
+                pdf_bookmark_safe,
             );
             if allow_emphasis {
                 parts.push_str(&format!(r"\textit{{{inner}}}"));
@@ -796,7 +808,7 @@ fn render_heading_upper(title: &str, refs: &RefRegistry) -> String {
     if pos < title.len() {
         uppered.push_str(&title[pos..].to_uppercase());
     }
-    render_inline_opts(&uppered, Some(refs), true, false, false, true, false, false)
+    render_inline_opts(&uppered, Some(refs), true, false, false, true, false, false, true)
 }
 
 static LEADING_H_NUM_RX: Lazy<Regex> =
@@ -811,7 +823,7 @@ fn render_heading_sentence(title: &str, refs: &RefRegistry) -> String {
     } else {
         cap_first_outside_code(trimmed)
     };
-    render_inline_opts(&normalized, Some(refs), true, false, false, true, false, false)
+    render_inline_opts(&normalized, Some(refs), true, false, false, true, false, false, true)
 }
 
 static VIS_MATH_RX: Lazy<Regex> = Lazy::new(|| Regex::new(r"\$[^$\n]+\$").unwrap());
@@ -1211,7 +1223,7 @@ fn render_blocks(
                         None => format!("Листинг {l_num}"),
                     };
                     let cap_tex =
-                        render_inline_opts(&full_cap, Some(refs), true, false, false, true, false, false);
+                        render_inline_opts(&full_cap, Some(refs), true, false, false, true, false, false, false);
                     let lbl_anchor = label
                         .as_ref()
                         .map(|l| format!("\\phantomsection\\label{{{l}}}"))
@@ -1459,10 +1471,10 @@ fn render_blocks(
                     format!("Рисунок {fig_num} – {clean_cap}")
                 };
                 let cap_tex =
-                    render_inline_opts(&cap_text, Some(refs), true, false, false, true, false, false);
+                    render_inline_opts(&cap_text, Some(refs), true, false, false, true, false, false, false);
                 let expl_tex = explication.as_ref().map(|e| {
                     let rendered =
-                        render_inline_opts(e.trim(), Some(refs), true, false, false, true, false, false);
+                        render_inline_opts(e.trim(), Some(refs), true, false, false, true, false, false, false);
                     format!("\\vspace{{0.25em}}\n{{\\normalsize\\setstretch{{1}} {rendered}\\par}}\n")
                 }).unwrap_or_default();
 
@@ -1553,6 +1565,7 @@ fn render_blocks(
                             false,
                             false,
                             false,
+                            false,
                         );
                         let left_bar = if j == 0 { "|" } else { "" };
                         let w = weights[j];
@@ -1587,11 +1600,13 @@ fn render_blocks(
                         true,
                         false,
                         false,
+                        false,
                     );
                     let cont_tex = render_inline_opts(
                         &format!("Продолжение таблицы {t_num}"),
                         Some(refs),
                         true,
+                        false,
                         false,
                         false,
                         false,
@@ -1688,7 +1703,7 @@ fn render_blocks(
                     String::new()
                 } else {
                     let norm_t = normalize_caption_text(title.trim());
-                    render_inline_opts(&norm_t, Some(refs), true, false, false, true, false, false)
+                    render_inline_opts(&norm_t, Some(refs), true, false, false, true, false, false, true)
                 };
                 let lbl_cmd = label
                     .as_ref()

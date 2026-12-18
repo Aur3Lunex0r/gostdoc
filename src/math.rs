@@ -818,3 +818,410 @@ pub fn split_gost_display_equation(math_body: &str) -> Option<String> {
         chosen.join(" \\\\\n")
     ))
 }
+
+fn to_unicode_superscript(ch: char) -> Option<char> {
+    Some(match ch {
+        '0' => '⁰',
+        '1' => '¹',
+        '2' => '²',
+        '3' => '³',
+        '4' => '⁴',
+        '5' => '⁵',
+        '6' => '⁶',
+        '7' => '⁷',
+        '8' => '⁸',
+        '9' => '⁹',
+        '+' => '⁺',
+        '-' => '⁻',
+        '=' => '⁼',
+        '(' => '⁽',
+        ')' => '⁾',
+        'e' => 'ᵉ',
+        'd' => 'ᵈ',
+        'n' => 'ⁿ',
+        'm' => 'ᵐ',
+        'k' => 'ᵏ',
+        'i' => 'ⁱ',
+        _ => return None,
+    })
+}
+
+fn to_unicode_subscript(ch: char) -> Option<char> {
+    Some(match ch {
+        '0' => '₀',
+        '1' => '₁',
+        '2' => '₂',
+        '3' => '₃',
+        '4' => '₄',
+        '5' => '₅',
+        '6' => '₆',
+        '7' => '₇',
+        '8' => '₈',
+        '9' => '₉',
+        '+' => '₊',
+        '-' => '₋',
+        '=' => '₌',
+        '(' => '₍',
+        ')' => '₎',
+        _ => return None,
+    })
+}
+
+fn latex_cmd_to_pdf(cmd: &str) -> Option<&'static str> {
+    Some(match cmd {
+        // Lowercase Greek
+        "alpha" => "α",
+        "beta" => "β",
+        "gamma" => "γ",
+        "delta" => "δ",
+        "epsilon" => "ϵ",
+        "varepsilon" => "ε",
+        "zeta" => "ζ",
+        "eta" => "η",
+        "theta" => "θ",
+        "vartheta" => "ϑ",
+        "iota" => "ι",
+        "kappa" => "κ",
+        "lambda" => "λ",
+        "mu" => "μ",
+        "nu" => "ν",
+        "xi" => "ξ",
+        "pi" => "π",
+        "varpi" => "ϖ",
+        "rho" => "ρ",
+        "varrho" => "ϱ",
+        "sigma" => "σ",
+        "varsigma" => "ς",
+        "tau" => "τ",
+        "upsilon" => "υ",
+        "phi" => "ϕ",
+        "varphi" => "φ",
+        "chi" => "χ",
+        "psi" => "ψ",
+        "omega" => "ω",
+        // Uppercase Greek
+        "Gamma" => "Γ",
+        "Delta" => "Δ",
+        "Theta" => "Θ",
+        "Lambda" => "Λ",
+        "Xi" => "Ξ",
+        "Pi" => "Π",
+        "Sigma" => "Σ",
+        "Upsilon" => "Υ",
+        "Phi" => "Φ",
+        "Psi" => "Ψ",
+        "Omega" => "Ω",
+        // Operators & relations
+        "cdot" => "·",
+        "times" => "×",
+        "div" => "÷",
+        "pm" => "±",
+        "mp" => "∓",
+        "approx" => "≈",
+        "neq" | "ne" => "≠",
+        "equiv" => "≡",
+        "le" | "leq" => "≤",
+        "ge" | "geq" => "≥",
+        "ll" => "≪",
+        "gg" => "≫",
+        "infty" => "∞",
+        "circ" => "°",
+        "to" | "rightarrow" => "→",
+        "leftarrow" => "←",
+        "Rightarrow" => "⇒",
+        "Leftrightarrow" => "⇔",
+        "in" => "∈",
+        "notin" => "∉",
+        "subset" => "⊂",
+        "subseteq" => "⊆",
+        "cup" => "∪",
+        "cap" => "∩",
+        "forall" => "∀",
+        "exists" => "∃",
+        "partial" => "∂",
+        "nabla" => "∇",
+        "sum" => "∑",
+        "prod" => "∏",
+        "int" => "∫",
+        "ldots" | "dots" | "cdots" => "…",
+        "emptyset" | "varnothing" => "∅",
+        "propto" => "∝",
+        "sim" => "∼",
+        "simeq" => "≃",
+        "cong" => "≅",
+        "perp" => "⊥",
+        "parallel" => "∥",
+        "angle" => "∠",
+        "mid" => "|",
+        "prime" => "′",
+        // Common math functions
+        "mod" | "bmod" => "mod",
+        "gcd" => "gcd",
+        "lcm" => "lcm",
+        "log" => "log",
+        "ln" => "ln",
+        "lg" => "lg",
+        "exp" => "exp",
+        "sin" => "sin",
+        "cos" => "cos",
+        "tan" => "tan",
+        "tg" => "tg",
+        "ctg" => "ctg",
+        "cot" => "cot",
+        "min" => "min",
+        "max" => "max",
+        "sup" => "sup",
+        "inf" => "inf",
+        "lim" => "lim",
+        "det" => "det",
+        "dim" => "dim",
+        "ker" => "ker",
+        "deg" => "deg",
+        "arg" => "arg",
+        "sgn" => "sgn",
+        _ => return None,
+    })
+}
+
+fn read_latex_group(chars: &[char], i: &mut usize) -> String {
+    let n = chars.len();
+    while *i < n && chars[*i].is_whitespace() {
+        *i += 1;
+    }
+    if *i >= n {
+        return String::new();
+    }
+    if chars[*i] == '{' {
+        let mut depth = 0usize;
+        let start = *i + 1;
+        while *i < n {
+            let c = chars[*i];
+            if c == '\\' && *i + 1 < n {
+                *i += 2;
+                continue;
+            }
+            if c == '{' {
+                depth += 1;
+            } else if c == '}' {
+                depth -= 1;
+                if depth == 0 {
+                    let s: String = chars[start..*i].iter().collect();
+                    *i += 1;
+                    return s;
+                }
+            }
+            *i += 1;
+        }
+        return chars[start..n].iter().collect();
+    }
+    if chars[*i] == '\\' {
+        let start = *i;
+        *i += 1;
+        if *i < n && chars[*i].is_ascii_alphabetic() {
+            while *i < n && chars[*i].is_ascii_alphabetic() {
+                *i += 1;
+            }
+        } else if *i < n {
+            *i += 1;
+        }
+        return chars[start..*i].iter().collect();
+    }
+    let ch = chars[*i];
+    *i += 1;
+    ch.to_string()
+}
+
+fn format_pdf_math_atom(s: &str) -> String {
+    let t = s.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    let simple = t.chars().count() == 1 || t.chars().all(|c| c.is_alphanumeric());
+    if simple {
+        t.to_string()
+    } else {
+        format!("({t})")
+    }
+}
+
+fn convert_math_to_pdf_inner(expr: &str) -> String {
+    let chars: Vec<char> = expr.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(expr.len());
+    let mut i = 0;
+
+    while i < n {
+        let ch = chars[i];
+        if ch == '\\' {
+            if i + 1 < n && chars[i + 1].is_ascii_alphabetic() {
+                let start = i + 1;
+                i += 1;
+                while i < n && chars[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                let cmd: String = chars[start..i].iter().collect();
+                match cmd.as_str() {
+                    "frac" | "dfrac" | "tfrac" => {
+                        let a = convert_math_to_pdf_inner(&read_latex_group(&chars, &mut i));
+                        let b = convert_math_to_pdf_inner(&read_latex_group(&chars, &mut i));
+                        out.push_str(&format!(
+                            "{}/{}",
+                            format_pdf_math_atom(&a),
+                            format_pdf_math_atom(&b)
+                        ));
+                    }
+                    "sqrt" => {
+                        while i < n && chars[i].is_whitespace() {
+                            i += 1;
+                        }
+                        if i < n && chars[i] == '[' {
+                            i += 1;
+                            let r_start = i;
+                            while i < n && chars[i] != ']' {
+                                i += 1;
+                            }
+                            let root = convert_math_to_pdf_inner(
+                                &chars[r_start..i].iter().collect::<String>(),
+                            );
+                            if i < n {
+                                i += 1;
+                            }
+                            if !root.is_empty() && !root.contains('\\') {
+                                if let Some(sup) = root
+                                    .chars()
+                                    .map(to_unicode_superscript)
+                                    .collect::<Option<String>>()
+                                {
+                                    out.push_str(&sup);
+                                }
+                            }
+                        }
+                        let inner = convert_math_to_pdf_inner(&read_latex_group(&chars, &mut i));
+                        out.push('√');
+                        out.push_str(&format_pdf_math_atom(&inner));
+                    }
+                    "pmod" => {
+                        let m = convert_math_to_pdf_inner(&read_latex_group(&chars, &mut i));
+                        out.push_str(&format!(" (mod {})", m.trim()));
+                    }
+                    "text" | "mbox" | "textrm" | "textbf" | "textit" | "texttt" | "textsf"
+                    | "operatorname" | "mathrm" | "mathit" | "mathbf" | "mathsf" | "mathtt"
+                    | "mathbb" | "mathcal" | "mathfrak" | "boldsymbol" | "bm" | "hat" | "bar"
+                    | "vec" | "tilde" | "dot" | "ddot" | "overline" | "underline" | "widetilde"
+                    | "widehat" => {
+                        let inner = convert_math_to_pdf_inner(&read_latex_group(&chars, &mut i));
+                        out.push_str(&inner);
+                    }
+                    "left" | "right" | "big" | "Big" | "bigg" | "Bigg" | "bigl" | "bigr"
+                    | "Bigl" | "Bigr" => {}
+                    "quad" | "qquad" => out.push(' '),
+                    _ => {
+                        if let Some(u) = latex_cmd_to_pdf(&cmd) {
+                            out.push_str(u);
+                        }
+                    }
+                }
+                continue;
+            } else if i + 1 < n {
+                let next = chars[i + 1];
+                i += 2;
+                match next {
+                    ',' | ';' | ':' | ' ' | '\\' => out.push(' '),
+                    '!' | '{' | '}' | '^' | '~' => {}
+                    '%' => out.push_str(r"\%"),
+                    '#' => out.push_str(r"\#"),
+                    '&' => out.push_str(r"\&"),
+                    '$' => out.push_str(r"\$"),
+                    '_' => out.push_str(r"\_"),
+                    _ => out.push(next),
+                }
+                continue;
+            } else {
+                i += 1;
+                continue;
+            }
+        }
+
+        if ch == '^' {
+            i += 1;
+            let inner = convert_math_to_pdf_inner(&read_latex_group(&chars, &mut i));
+            let trimmed = inner.trim();
+            if !trimmed.is_empty() {
+                if !trimmed.contains('\\') {
+                    if let Some(sup) = trimmed
+                        .chars()
+                        .map(to_unicode_superscript)
+                        .collect::<Option<String>>()
+                    {
+                        out.push_str(&sup);
+                        continue;
+                    }
+                }
+                out.push_str(r"\textasciicircum{}");
+                out.push_str(&format_pdf_math_atom(trimmed));
+            }
+            continue;
+        }
+
+        if ch == '_' {
+            i += 1;
+            let inner = convert_math_to_pdf_inner(&read_latex_group(&chars, &mut i));
+            let trimmed = inner.trim();
+            if !trimmed.is_empty() {
+                if !trimmed.contains('\\') {
+                    if let Some(sub) = trimmed
+                        .chars()
+                        .map(to_unicode_subscript)
+                        .collect::<Option<String>>()
+                    {
+                        out.push_str(&sub);
+                        continue;
+                    }
+                }
+                out.push_str(r"\_");
+                out.push_str(trimmed);
+            }
+            continue;
+        }
+
+        if matches!(ch, '{' | '}' | '$' | '%' | '#' | '&') {
+            i += 1;
+            continue;
+        }
+
+        if ch == '~' {
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+
+        out.push(ch);
+        i += 1;
+    }
+
+    out
+}
+
+/// Converts raw inline math content (without outer `$...$`) into clean Unicode text
+/// safe for `\texorpdfstring{<tex>}{<pdf>}` in `hyperref` PDF bookmarks.
+pub fn math_to_pdf_string(expr: &str) -> String {
+    let raw = convert_math_to_pdf_inner(expr);
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() && !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+

@@ -884,6 +884,51 @@ fn test_consecutive_equations_guard_nointerlineskip() {
     assert!(tex.contains("\\fi%\n\\sbox{\\gostEqBox}"), "expected % after \\fi between consecutive equations: {tex}");
 }
 
+#[test]
+fn test_heading_math_uses_texorpdfstring_for_pdf_bookmarks() {
+    let md = concat!(
+        "---\npreset: none\n---\n",
+        "# Ход работы\n",
+        "## Задача 7. Утечка $φ(n)$\n",
+        "## Задача 8. Близкие $p$ и $q$ – метод Ферма\n",
+        "### Тест $\\alpha + \\text{НОД}(a, b) = x^2 + y_1 + \\frac{1}{n}$\n",
+        "В тексте формула $φ(n)$ остаётся без texorpdfstring.\n\n",
+        ":::appendix А Проверка $\\varphi(n)$ {#app:phi}\n",
+        "Текст приложения.\n",
+        ":::\n",
+    );
+    let tex = generate_latex_from_str(md, Path::new(".")).unwrap();
+
+    // Headings pass safe Unicode text to hyperref PDF bookmarks instead of \varphi (\mitvarphi crash)
+    assert!(
+        tex.contains(r"\texorpdfstring{$\varphi (n)$}{φ(n)}"),
+        "expected texorpdfstring for φ(n) in heading: {tex}"
+    );
+    assert!(
+        tex.contains(r"\texorpdfstring{$p$}{p}"),
+        "expected texorpdfstring for $p$ in heading: {tex}"
+    );
+    assert!(
+        tex.contains(r"\texorpdfstring{$q$}{q}"),
+        "expected texorpdfstring for $q$ in heading: {tex}"
+    );
+    assert!(
+        tex.contains(r"}{α + НОД(a, b) = x² + y₁ + 1/n}"),
+        "expected clean Unicode PDF string for complex heading math: {tex}"
+    );
+    // Appendix title also goes into \addcontentsline
+    assert!(
+        tex.contains(r"\addcontentsline{toc}{section}{ПРИЛОЖЕНИЕ А Проверка \texorpdfstring{$\varphi(n)$}{φ(n)}}"),
+        "expected texorpdfstring in appendix TOC line: {tex}"
+    );
+    // Body prose math must NOT be wrapped in \texorpdfstring
+    assert!(
+        tex.contains("формула $\\varphi (n)$ остаётся без texorpdfstring."),
+        "body prose math should stay bare: {tex}"
+    );
+}
+
+
 
 
 
