@@ -949,6 +949,11 @@ fn render_blocks(
                     .as_ref()
                     .map(|l| format!("\\label{{{l}}}"))
                     .unwrap_or_default();
+                let next_is_table =
+                    idx + 1 < n && matches!(blocks[idx + 1], Block::Table { .. });
+                if *level >= 2 && next_is_table {
+                    out.push_str("\\gostNeedspace{5.5cm}\n");
+                }
                 match level {
                     1 => {
                         let is_num = NUMBERED_H1_RX.is_match(title.trim()) && !is_structural_h1(title);
@@ -987,6 +992,8 @@ fn render_blocks(
                 } else {
                     let next_is_equation =
                         idx + 1 < n && matches!(blocks[idx + 1], Block::Equation { .. });
+                    let next_is_table =
+                        idx + 1 < n && matches!(blocks[idx + 1], Block::Table { .. });
                     let keep_next = text.trim_end().ends_with(':')
                         && idx + 1 < n
                         && !matches!(blocks[idx + 1], Block::Toc | Block::PageBreak | Block::Heading { .. });
@@ -997,6 +1004,10 @@ fn render_blocks(
                         } else {
                             out.push_str(&format!("{rendered}%\n"));
                         }
+                    } else if keep_next && next_is_table {
+                        // Reserve room for this intro paragraph + table caption/header/first row
+                        // instead of emitting \nopagebreak[4] before longtable (which collides with \LT@start).
+                        out.push_str(&format!("\\gostNeedspace{{6cm}}\n{rendered}\n\n"));
                     } else if keep_next {
                         out.push_str(&format!("{rendered}\\nopagebreak[4]\n\n"));
                     } else {
@@ -1060,13 +1071,19 @@ fn render_blocks(
                         .map(|l| format!("\\phantomsection\\label{{{l}}}"))
                         .unwrap_or_default();
                     out.push_str(&format!(
-                        "\\needspace{{4\\baselineskip}}\n\
+                        "\\gostNeedspace{{4\\baselineskip}}\n\
                          \\vspace{{0.45\\baselineskip}}\n\
                          {{\\noindent\\normalsize\\setstretch{{1}}\\hyphenpenalty=10000\\exhyphenpenalty=10000{lbl_anchor} {cap_tex}\\par}}\n\
                          \\nopagebreak[4]\\vspace{{0.15\\baselineskip}}\\nopagebreak[4]%\n"
                     ));
                 } else {
-                    out.push_str("\\par\\nopagebreak[4]\\vspace{0.35\\baselineskip}\\nopagebreak[4]\n");
+                    let prev_keep_next = idx > 0
+                        && matches!(&blocks[idx - 1], Block::Para { text, .. } if text.trim_end().ends_with(':'));
+                    if prev_keep_next {
+                        out.push_str("\\par\\nopagebreak[4]\\vspace{0.35\\baselineskip}\\nopagebreak[4]\n");
+                    } else {
+                        out.push_str("\\par\\vspace{0.35\\baselineskip}\n");
+                    }
                 }
 
                 let verb_opts = "fontsize=\\linespread{1}\\fontsize{12pt}{14pt}\\selectfont,tabsize=4,breaklines=true,breakanywhere=true,breaksymbolleft={},breaksymbolright={},listparameters={\\setlength{\\topsep}{0pt}\\setlength{\\partopsep}{0pt}\\setlength{\\parsep}{0pt}\\setlength{\\itemsep}{0pt}\\setlength{\\parskip}{0pt}}";
@@ -1313,8 +1330,15 @@ fn render_blocks(
                     .map(|l| format!("\\phantomsection\\label{{{l}}}"))
                     .unwrap_or_default();
 
+                let prev_keep_next = idx > 0
+                    && matches!(&blocks[idx - 1], Block::Para { text, .. } if text.trim_end().ends_with(':'));
+                let pre_img_space = if prev_keep_next {
+                    "\\nopagebreak[4]\\vspace{0.55\\baselineskip}\\nopagebreak[4]"
+                } else {
+                    "\\par\\vspace{0.55\\baselineskip}"
+                };
                 out.push_str(&format!(
-                    "\\nopagebreak[4]\\vspace{{0.55\\baselineskip}}\\nopagebreak[4]\n\
+                    "{pre_img_space}\n\
                      \\noindent\\begin{{minipage}}{{\\linewidth}}\n\
                      \\centering\\setstretch{{1}}{lbl_anchor}\n\
                      \\includegraphics[{img_opt}]{{\\detokenize{{{path_str}}}}}\\par\n\
@@ -1437,21 +1461,25 @@ fn render_blocks(
                     (lbl_anchor, "\\hline\n".to_string(), "\\hline\n".to_string())
                 };
 
+                // Keep \endfoot empty so \LT@foot stays void (prevents longtable from stamping
+                // an orphan \hline onto prose before the table starts). Split pages still receive
+                // a closed bottom horizontal border via longtable's \LT@@hline (`\\*\n\hline`).
                 let last_foot = if parsed_rows.is_empty() {
                     "\\endfoot\n\\endlastfoot\n"
                 } else {
-                    "\\hline\n\\endfoot\n\\hline\n\\endlastfoot\n"
+                    "\\endfoot\n\\hline\n\\endlastfoot\n"
                 };
 
                 out.push_str(&format!(
-                    "\\begingroup\n\
+                    "\\gostNeedspace{{3.5cm}}\n\
+                     \\begingroup\n\
                      \\setstretch{{1}}\n\
                      \\fontsize{{12pt}}{{14pt}}\\selectfont\n\
                      \\hyphenpenalty=50\\exhyphenpenalty=50\n\
                      \\setlength{{\\tabcolsep}}{{{tabcolsep_pt:.1}pt}}\n\
                      \\renewcommand{{\\arraystretch}}{{1.2}}\n\
-                     \\setlength{{\\LTpre}}{{12pt}}\n\
-                     \\setlength{{\\LTpost}}{{12pt}}\n\
+                     \\setlength{{\\LTpre}}{{12pt plus 2pt minus 2pt}}\n\
+                     \\setlength{{\\LTpost}}{{12pt plus 2pt minus 2pt}}\n\
                      {pre_table_anchor}\
                      \\begin{{longtable}}{{{col_specs}}}\n\
                      {first_cap_row}\
@@ -1465,7 +1493,6 @@ fn render_blocks(
                      {last_foot}"
                 ));
 
-                let keep_short_together = parsed_rows.len() <= 3;
                 for (r_idx, row) in parsed_rows.iter().enumerate() {
                     if r_idx > 0 {
                         out.push_str("\\hline\n");
@@ -1475,7 +1502,10 @@ fn render_blocks(
                         .map(|c| render_inline(c, Some(refs), true, true, true, false))
                         .collect();
                     out.push_str(&cells_tex.join(" & "));
-                    if keep_short_together && r_idx + 1 < parsed_rows.len() {
+                    if r_idx + 1 < parsed_rows.len() {
+                        // `\\*` forbids breaking before the following `\hline`, so any split between
+                        // rows breaks inside longtable's `\LT@@hline` (\penalty -51), guaranteeing a
+                        // closed bottom rule on the outgoing page (GOST 7.32-2017 p. 6.6.6).
                         out.push_str(" \\\\*\n");
                     } else {
                         out.push_str(" \\\\\n");
@@ -1796,6 +1826,21 @@ pub fn render_document(
 \setlength{\cftsubsubsecindent}{2.4em}
 
 \makeatletter
+% Exact space guard without leaving stretchable glue / negative penalties on the MVL
+% (unlike lowercase \needspace, which poisons later longtable page breaks when \parskip=0pt).
+\newcommand{\gostNeedspace}[1]{%
+  \par
+  \ifdim\pagegoal<\maxdimen
+    \begingroup
+      \setlength{\dimen@}{#1}%
+      \dimen@ii\pagegoal \advance\dimen@ii-\pagetotal
+      \ifdim\dimen@ii<\dimen@
+        \ifdim\dimen@ii>\z@ \vfil \fi
+        \break
+      \fi
+    \endgroup
+  \fi
+}
 \newcommand{\gostToc}{%
   {\centering\normalsize\setstretch{1}\hyphenpenalty=10000\exhyphenpenalty=10000\textbf{СОДЕРЖАНИЕ}\par}%
   \nopagebreak[4]\vspace{0.6\baselineskip}\nopagebreak[4]%
@@ -1819,7 +1864,7 @@ pub fn render_document(
   \nopagebreak[4]\vspace{0.6\baselineskip}\nopagebreak[4]%
 }
 \newcommand{\gostHTwo}[2]{%
-  \needspace{4\baselineskip}%
+  \gostNeedspace{4\baselineskip}%
   \vspace{0.8\baselineskip}%
   \phantomsection#1%
   \addcontentsline{toc}{subsection}{#2}%
@@ -1827,7 +1872,7 @@ pub fn render_document(
   \nopagebreak[4]\vspace{0.4\baselineskip}\nopagebreak[4]%
 }
 \newcommand{\gostHThree}[2]{%
-  \needspace{4\baselineskip}%
+  \gostNeedspace{4\baselineskip}%
   \vspace{0.6\baselineskip}%
   \phantomsection#1%
   \addcontentsline{toc}{subsubsection}{#2}%
@@ -1835,7 +1880,7 @@ pub fn render_document(
   \nopagebreak[4]\vspace{0.3\baselineskip}\nopagebreak[4]%
 }
 \newcommand{\gostHFour}[2]{%
-  \needspace{3\baselineskip}%
+  \gostNeedspace{3\baselineskip}%
   \vspace{0.5\baselineskip}%
   \phantomsection#1%
   {\raggedright\normalsize\setstretch{1}\hyphenpenalty=10000\exhyphenpenalty=10000\hspace*{1.25cm}\textbf{#2}\par}%

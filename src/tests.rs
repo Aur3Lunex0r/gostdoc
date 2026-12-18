@@ -465,9 +465,10 @@ fn test_latex_no_hypertarget_unicode_math_and_table_polish() {
     // Paragraph attached directly to equation without blank line (no phantom empty line above equation)
     assert!(tex.contains(":\\nopagebreak[4]%\n\\sbox{\\gostEqBox}"));
 
-    // Table uses m{...} header cells and GOST \hline\endfoot / \hline\endlastfoot
+    // Table uses m{...} header cells, void \endfoot + \hline\endlastfoot, and \\*\n\hline row splits
     assert!(tex.contains(r">\centering\arraybackslash}m{\dimexpr") || tex.contains(r"{\centering\arraybackslash}m{\dimexpr"));
-    assert!(tex.contains("\\hline\n\\endfoot\n\\hline\n\\endlastfoot\n"));
+    assert!(tex.contains("\\endfoot\n\\hline\n\\endlastfoot\n"));
+    assert!(!tex.contains("\\hline\n\\endfoot\n"));
     // CVE preserved intact in table
     assert!(tex.contains("CVE-2026-63030"));
 }
@@ -597,9 +598,10 @@ fn test_gost_prose_hyphenation_headings_spacing_and_identifiers() {
     assert!(tex.contains("\\par\\nopagebreak[4]\\vspace{0.35\\baselineskip}\\nopagebreak[4]"));
     assert!(tex.contains("\\end{Verbatim}\n\\endgroup\n\\vspace{0.3\\baselineskip}"));
 
-    // Table spacing uses explicit 12pt LTpre/LTpost and uniform \normalsize caption
-    assert!(tex.contains(r"\setlength{\LTpre}{12pt}"));
-    assert!(tex.contains(r"\setlength{\LTpost}{12pt}"));
+    // Table spacing uses flexible 12pt LTpre/LTpost, \gostNeedspace guard, and uniform \normalsize caption
+    assert!(tex.contains(r"\setlength{\LTpre}{12pt plus 2pt minus 2pt}"));
+    assert!(tex.contains(r"\setlength{\LTpost}{12pt plus 2pt minus 2pt}"));
+    assert!(tex.contains(r"\gostNeedspace{3.5cm}"));
     assert!(tex.contains(r"\normalsize\setstretch{1}\hyphenpenalty=10000\exhyphenpenalty=10000 Таблица 1 – Сводка"));
 }
 
@@ -647,11 +649,12 @@ fn test_gost_732_2017_automated_compliance() {
     assert!(tex.contains(r"1)\hspace{0.25em}первый шаг;"), "got: {tex}");
     assert!(tex.contains(r"2)\hspace{0.25em}второй шаг."), "got: {tex}");
 
-    // p. 6.1.1, 6.6.3, 6.6.5: table caption capitalized, dot stripped, no \ttfamily; headers capitalized & dot stripped except шт.; split border present
+    // p. 6.1.1, 6.6.3, 6.6.5: table caption capitalized, dot stripped, no \ttfamily; headers capitalized & dot stripped except шт.; void \endfoot + \hline\endlastfoot
     assert!(tex.contains("Таблица 1 – Сводная таблица по authors"), "got: {tex}");
     assert!(tex.contains("{Имя поля}"));
     assert!(tex.contains("{Кол-во, шт.}"));
-    assert!(tex.contains("\\hline\n\\endfoot\n\\hline\n\\endlastfoot\n"));
+    assert!(tex.contains("\\endfoot\n\\hline\n\\endlastfoot\n"));
+    assert!(!tex.contains("\\hline\n\\endfoot\n"));
 
     // p. 6.1.1, 6.5.7, 6.5.8: figure caption & explication uniform \normalsize Times New Roman without \ttfamily or trailing dot
     assert!(tex.contains("Рисунок 1 – Наполнение таблицы authors"), "got: {tex}");
@@ -672,4 +675,43 @@ fn test_gost_732_2017_automated_compliance() {
     assert!(errs.iter().any(|e| e.contains("латинские I, O")), "errs: {errs:?}");
 }
 
+#[test]
+fn test_longtable_no_orphan_endfoot_or_stretch_needspace() {
+    let md = concat!(
+        "---\npreset: none\n---\n",
+        "# ХОД РАБОТЫ\n",
+        "## Экспорт базы данных\n",
+        "Для выполнения задачи выбирается утилита `pg_dump` и выгружает базу в SQL-файл.\n\n",
+        "```shell\n",
+        "pg_dump -h 127.0.0.1 -p 5432 -U db_admin publishing_db\n",
+        "```\n\n",
+        "Назначение ключей приведено в таблице @tbl:flags:\n\n",
+        ": Ключи и флаги утилиты pg_dump {#tbl:flags}\n\n",
+        "| Ключ | Назначение |\n",
+        "| --- | --- |\n",
+        "| `-h` | Адрес сервера |\n",
+        "| `-p` | Порт сервера |\n",
+        "| `-U` | Имя пользователя |\n",
+        "| `-f` | Выходной файл |\n",
+    );
+    let tex = generate_latex_from_str(md, Path::new(".")).unwrap();
 
+    // Never emit lowercase \needspace{...} (which leaves stretchable glue + penalty -100 on MVL and breaks later longtables)
+    assert!(!tex.contains(r"\needspace{"), "lowercase \\needspace must be replaced by \\gostNeedspace");
+    assert!(tex.contains(r"\newcommand{\gostNeedspace}[1]"));
+
+    // Paragraph ending with '.' before uncaptioned code must NOT glue via \nopagebreak[4]
+    assert!(tex.contains("SQL-файл.\n\n\\par\\vspace{0.35\\baselineskip}\n"), "got: {tex}");
+
+    // Intro paragraph ending with ':' before table uses \gostNeedspace{6cm} instead of \nopagebreak[4]
+    assert!(tex.contains("\\gostNeedspace{6cm}\nНазначение ключей"), "got: {tex}");
+    assert!(!tex.contains("1}:\\nopagebreak[4]"), "must not emit \\nopagebreak[4] directly before longtable");
+
+    // Longtable uses \gostNeedspace{3.5cm}, empty \endfoot, \hline\endlastfoot, and \\*\n\hline between all non-final rows
+    assert!(tex.contains("\\gostNeedspace{3.5cm}\n\\begingroup"));
+    assert!(tex.contains("\\endfoot\n\\hline\n\\endlastfoot\n"));
+    assert!(!tex.contains("\\hline\n\\endfoot\n"));
+    assert!(tex.contains("Адрес сервера \\\\*\n\\hline\n"), "got: {tex}");
+    assert!(tex.contains("Имя пользователя \\\\*\n\\hline\n"), "got: {tex}");
+    assert!(tex.contains("Выходной файл \\\\\n\\end{longtable}"), "got: {tex}");
+}
