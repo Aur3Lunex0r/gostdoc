@@ -1261,10 +1261,8 @@ func renderHeadingSentence(title string, refs *RefRegistry) string {
 }
 
 var (
-	visMathRx = regexp.MustCompile(`\$[^$\n]+\$`)
 	visLinkRx = regexp.MustCompile(`\[([^\]]+)\]\([^)]+\)`)
 	visWikiRx = regexp.MustCompile(`\[\[(?:[^|\]]+\|)?([^\]]+)\]\]`)
-	visCodeRx = regexp.MustCompile("``[^`]+``|`[^`]+`")
 	visEmphRx = regexp.MustCompile(`\*\*|\*|~~|==`)
 	visUnitRx = regexp.MustCompile(`(\d)\s+(` + ruUnitsAlt + `)`)
 	visBrRx   = regexp.MustCompile(`(?i)<br\s*/?>`)
@@ -1277,9 +1275,18 @@ func tableCharWidthPt(ch rune, isMono bool) float64 {
 	switch ch {
 	case ' ', NBSP, '.', ',', ':', ';', '!', '\'', '"', 'i', 'l', 'I', 'j', 't', 'f', 'r', '(', ')', '[', ']', '|', '/':
 		return 3.8
+	case '-':
+		return 4.2
+	case MinusChar, '–', '+', '=', '<', '>', '±', '≤', '≥', '≈', '×', '÷':
+		return 7.0
+	case '—':
+		return 12.0
 	case 'Ж', 'Ш', 'Щ', 'Ю', 'Ы', 'Ф', 'М', 'Д', 'W', 'M', 'ж', 'ш', 'щ', 'ю', 'ы', 'ф', 'м', 'w', 'm', '%', '@':
 		return 8.0
 	default:
+		if isASCIIDigit(ch) {
+			return 6.2
+		}
 		if unicode.IsUpper(ch) {
 			return 7.2
 		}
@@ -1289,42 +1296,271 @@ func tableCharWidthPt(ch rune, isMono bool) float64 {
 
 type styledChar struct {
 	ch     rune
+	w      float64
 	isMono bool
 }
 
-func measureTableLinePt(raw string, allowMono, isHeader bool) (float64, float64, int) {
-	s1 := visMathRx.ReplaceAllString(raw, "XXXX")
-	s2 := visLinkRx.ReplaceAllString(s1, "$1")
-	s3 := visWikiRx.ReplaceAllString(s2, "$1")
+func parseMathGroupRaw(s string, i int) (string, int) {
+	n := len(s)
+	if i >= n {
+		return "", n
+	}
+	if s[i] == '{' {
+		depth := 1
+		j := i + 1
+		for j < n && depth > 0 {
+			if s[j] == '\\' && j+1 < n {
+				j += 2
+				continue
+			}
+			if s[j] == '{' {
+				depth++
+			} else if s[j] == '}' {
+				depth--
+			}
+			j++
+		}
+		if depth == 0 {
+			return s[i+1 : j-1], j
+		}
+		return s[i+1:], n
+	}
+	if s[i] == '\\' {
+		j := i + 1
+		for j < n && isASCIIAlpha(rune(s[j])) {
+			j++
+		}
+		if j == i+1 && j < n {
+			j++
+		}
+		return s[i:j], j
+	}
+	r, sz := utf8.DecodeRuneInString(s[i:])
+	return string(r), i + sz
+}
 
-	styled := make([]styledChar, 0, len(s3))
-	pos := 0
-	for _, loc := range visCodeRx.FindAllStringIndex(s3, -1) {
-		if loc[0] > pos {
-			plain := visEmphRx.ReplaceAllString(s3[pos:loc[0]], "")
-			plain = visUnitRx.ReplaceAllString(plain, "$1"+string(NBSP)+"$2")
-			for _, ch := range plain {
-				styled = append(styled, styledChar{ch, false})
+func sumStyledWidth(items []styledChar) float64 {
+	total := 0.0
+	for _, sc := range items {
+		total += sc.w
+	}
+	return total
+}
+
+func appendMathStyledChars(expr string, scale float64, out *[]styledChar) {
+	i := 0
+	n := len(expr)
+	for i < n {
+		r, sz := utf8.DecodeRuneInString(expr[i:])
+		if unicode.IsSpace(r) {
+			i += sz
+			continue
+		}
+		if r == '{' {
+			grp, ni := parseMathGroupRaw(expr, i)
+			if grp == "," {
+				*out = append(*out, styledChar{ch: ',', w: 3.4 * scale})
+			} else {
+				appendMathStyledChars(grp, scale, out)
+			}
+			i = ni
+			continue
+		}
+		if r == '^' || r == '_' {
+			grp, ni := parseMathGroupRaw(expr, i+1)
+			appendMathStyledChars(grp, scale*0.72, out)
+			i = ni
+			continue
+		}
+		if r == '\\' {
+			j := i + 1
+			for j < n && isASCIIAlpha(rune(expr[j])) {
+				j++
+			}
+			if j == i+1 {
+				if j < n {
+					sym, ssz := utf8.DecodeRuneInString(expr[j:])
+					switch sym {
+					case ',':
+						*out = append(*out, styledChar{ch: NBSP, w: 2.5 * scale})
+					case ';':
+						*out = append(*out, styledChar{ch: NBSP, w: 3.5 * scale})
+					case ':':
+						*out = append(*out, styledChar{ch: NBSP, w: 3.0 * scale})
+					case ' ':
+						*out = append(*out, styledChar{ch: ' ', w: 3.8 * scale})
+					case '!':
+						// negative thin space
+					case '{', '}', '%', '$', '&', '#', '_':
+						*out = append(*out, styledChar{ch: sym, w: tableCharWidthPt(sym, false) * scale})
+					default:
+						*out = append(*out, styledChar{ch: sym, w: tableCharWidthPt(sym, false) * scale})
+					}
+					i = j + ssz
+				} else {
+					i = n
+				}
+				continue
+			}
+			cmd := expr[i+1 : j]
+			i = j
+			switch cmd {
+			case "text", "mathrm", "mathbf", "mathit", "mathsf", "operatorname", "mathbb", "mathcal", "boldsymbol":
+				for i < n && (expr[i] == ' ' || expr[i] == '\t') {
+					i++
+				}
+				grp, ni := parseMathGroupRaw(expr, i)
+				appendMathStyledChars(grp, scale, out)
+				i = ni
+			case "frac", "dfrac", "tfrac":
+				for i < n && (expr[i] == ' ' || expr[i] == '\t') {
+					i++
+				}
+				a, ni := parseMathGroupRaw(expr, i)
+				i = ni
+				for i < n && (expr[i] == ' ' || expr[i] == '\t') {
+					i++
+				}
+				b, ni2 := parseMathGroupRaw(expr, i)
+				i = ni2
+				var oa, ob []styledChar
+				appendMathStyledChars(a, scale*0.85, &oa)
+				appendMathStyledChars(b, scale*0.85, &ob)
+				w := math.Max(sumStyledWidth(oa), sumStyledWidth(ob)) + 4.0*scale
+				*out = append(*out, styledChar{ch: 'X', w: w})
+			case "sqrt":
+				for i < n && (expr[i] == ' ' || expr[i] == '\t') {
+					i++
+				}
+				if i < n && expr[i] == '[' {
+					if end := strings.IndexByte(expr[i:], ']'); end >= 0 {
+						i += end + 1
+					}
+				}
+				for i < n && (expr[i] == ' ' || expr[i] == '\t') {
+					i++
+				}
+				a, ni := parseMathGroupRaw(expr, i)
+				i = ni
+				*out = append(*out, styledChar{ch: '√', w: 7.0 * scale})
+				appendMathStyledChars(a, scale, out)
+			case "quad":
+				*out = append(*out, styledChar{ch: ' ', w: 12.0 * scale})
+			case "qquad":
+				*out = append(*out, styledChar{ch: ' ', w: 24.0 * scale})
+			case "left", "right", "big", "Big", "bigg", "Bigg", "limits", "nolimits", "displaystyle", "textstyle", "scriptstyle":
+				// sizing/delimiter modifiers consume zero width here
+			case "cdot":
+				*out = append(*out, styledChar{ch: '·', w: 3.5 * scale})
+			case "ldots", "cdots", "dots":
+				*out = append(*out, styledChar{ch: '…', w: 12.0 * scale})
+			case "le", "leq", "ge", "geq", "ne", "neq", "approx", "equiv", "pm", "mp", "times", "div", "to", "rightarrow", "leftarrow":
+				if scale >= 0.99 {
+					*out = append(*out, styledChar{ch: ' ', w: 2.5})
+				}
+				*out = append(*out, styledChar{ch: '=', w: 7.0 * scale})
+				if scale >= 0.99 {
+					*out = append(*out, styledChar{ch: ' ', w: 2.5})
+				}
+			case "sum", "prod", "int", "oplus", "Omega", "Delta", "Sigma", "Phi", "Pi", "infty":
+				*out = append(*out, styledChar{ch: 'Ω', w: 8.0 * scale})
+			default:
+				*out = append(*out, styledChar{ch: 'α', w: 6.5 * scale})
+			}
+			continue
+		}
+		if (r == '=' || r == '+' || r == '<' || r == '>') && scale >= 0.99 {
+			*out = append(*out, styledChar{ch: ' ', w: 2.5})
+			*out = append(*out, styledChar{ch: r, w: 7.0 * scale})
+			*out = append(*out, styledChar{ch: ' ', w: 2.5})
+			i += sz
+			continue
+		}
+		if r == '-' {
+			*out = append(*out, styledChar{ch: MinusChar, w: 7.0 * scale})
+			i += sz
+			continue
+		}
+		*out = append(*out, styledChar{ch: r, w: tableCharWidthPt(r, false) * scale})
+		i += sz
+	}
+}
+
+func appendPlainStyledChars(seg string, out *[]styledChar) {
+	plain := visEmphRx.ReplaceAllString(seg, "")
+	plain = visUnitRx.ReplaceAllString(plain, "$1"+string(NBSP)+"$2")
+	for i := 0; i < len(plain); {
+		r, sz := utf8.DecodeRuneInString(plain[i:])
+		w := tableCharWidthPt(r, false)
+		if r == '-' && i+sz < len(plain) && isASCIIDigit(rune(plain[i+sz])) {
+			w = 7.0
+		}
+		*out = append(*out, styledChar{ch: r, w: w})
+		i += sz
+	}
+}
+
+func measureTableLinePt(raw string, allowMono, isHeader bool) (float64, float64, int) {
+	s1 := visLinkRx.ReplaceAllString(raw, "$1")
+	s2 := visWikiRx.ReplaceAllString(s1, "$1")
+
+	styled := make([]styledChar, 0, len(s2))
+	plainStart := 0
+	n := len(s2)
+	for i := 0; i < n; {
+		if s2[i] == '`' {
+			if strings.HasPrefix(s2[i:], "``") {
+				if rel := strings.Index(s2[i+2:], "``"); rel >= 0 {
+					if i > plainStart {
+						appendPlainStyledChars(s2[plainStart:i], &styled)
+					}
+					inner := strings.TrimSpace(s2[i+2 : i+2+rel])
+					for _, ch := range inner {
+						styled = append(styled, styledChar{ch: ch, w: tableCharWidthPt(ch, allowMono), isMono: allowMono})
+					}
+					i = i + 2 + rel + 2
+					plainStart = i
+					continue
+				}
+			}
+			if rel := strings.IndexByte(s2[i+1:], '`'); rel >= 0 {
+				if i > plainStart {
+					appendPlainStyledChars(s2[plainStart:i], &styled)
+				}
+				inner := s2[i+1 : i+1+rel]
+				for _, ch := range inner {
+					styled = append(styled, styledChar{ch: ch, w: tableCharWidthPt(ch, allowMono), isMono: allowMono})
+				}
+				i = i + 1 + rel + 1
+				plainStart = i
+				continue
 			}
 		}
-		tok := s3[loc[0]:loc[1]]
-		inner := tok
-		if strings.HasPrefix(tok, "``") && strings.HasSuffix(tok, "``") && len(tok) >= 4 {
-			inner = strings.TrimSpace(tok[2 : len(tok)-2])
-		} else if len(tok) >= 2 {
-			inner = tok[1 : len(tok)-1]
+		if s2[i] == '$' && (i == 0 || s2[i-1] != '\\') && (i+1 < n && s2[i+1] != '$') {
+			end := -1
+			for j := i + 1; j < n; j++ {
+				if s2[j] == '\n' {
+					break
+				}
+				if s2[j] == '$' && s2[j-1] != '\\' {
+					end = j
+					break
+				}
+			}
+			if end > i+1 {
+				if i > plainStart {
+					appendPlainStyledChars(s2[plainStart:i], &styled)
+				}
+				appendMathStyledChars(s2[i+1:end], 1.0, &styled)
+				i = end + 1
+				plainStart = i
+				continue
+			}
 		}
-		for _, ch := range inner {
-			styled = append(styled, styledChar{ch, allowMono})
-		}
-		pos = loc[1]
+		i++
 	}
-	if pos < len(s3) {
-		plain := visEmphRx.ReplaceAllString(s3[pos:], "")
-		plain = visUnitRx.ReplaceAllString(plain, "$1"+string(NBSP)+"$2")
-		for _, ch := range plain {
-			styled = append(styled, styledChar{ch, false})
-		}
+	if plainStart < n {
+		appendPlainStyledChars(s2[plainStart:], &styled)
 	}
 
 	start := 0
@@ -1337,10 +1573,7 @@ func measureTableLinePt(raw string, allowMono, isHeader bool) (float64, float64,
 	}
 	trimmed := styled[start:end]
 
-	totalPt := 0.0
-	for _, sc := range trimmed {
-		totalPt += tableCharWidthPt(sc.ch, sc.isMono)
-	}
+	totalPt := sumStyledWidth(trimmed)
 	visChars := len(trimmed)
 
 	maxTokPt := 0.0
@@ -1379,7 +1612,7 @@ func measureTableLinePt(raw string, allowMono, isHeader bool) (float64, float64,
 		} else if tokLen >= 12 && hasUnderscore {
 			bestSeg, curSeg := 0.0, 0.0
 			for _, sc := range tok {
-				curSeg += tableCharWidthPt(sc.ch, sc.isMono)
+				curSeg += sc.w
 				if sc.ch == '_' {
 					if curSeg > bestSeg {
 						bestSeg = curSeg
@@ -1392,10 +1625,7 @@ func measureTableLinePt(raw string, allowMono, isHeader bool) (float64, float64,
 			}
 			effTokPt = math.Min(bestSeg, 115.0)
 		} else {
-			fullPt := 0.0
-			for _, sc := range tok {
-				fullPt += tableCharWidthPt(sc.ch, sc.isMono)
-			}
+			fullPt := sumStyledWidth(tok)
 			if hasMono {
 				effTokPt = math.Min(fullPt, 130.0)
 			} else if isHeader {
@@ -1434,7 +1664,8 @@ func measureTableCellPt(raw string, allowMono, isHeader bool) (float64, float64,
 }
 
 // ComputeTableColWeights computes physically accurate fractional column weights summing to 0.999
-// using floor-first pt allocation so headers and monospace identifiers never overflow into neighbors.
+// using floor-first pt allocation so headers, negative/math numbers, and monospace identifiers
+// never overflow into neighbors and surplus space is shared proportionally (no winner-take-all).
 func ComputeTableColWeights(hdrCells []string, parsedRows [][]string, inLandscape bool) []float64 {
 	ncols := len(hdrCells)
 	if ncols == 0 {
@@ -1454,18 +1685,20 @@ func ComputeTableColWeights(hdrCells []string, parsedRows [][]string, inLandscap
 
 	minPts := make([]float64, ncols)
 	prefPts := make([]float64, ncols)
+	natPts := make([]float64, ncols)
 
 	for j := 0; j < ncols; j++ {
 		normHdr := normalizeTableHeaderCell(hdrCells[j])
 		hTotalPt, hMinPt, hChars := measureTableCellPt(normHdr, false, true)
 		hWords := len(strings.Fields(normHdr))
-		hdrPref := hTotalPt + 4.0
+		hdrPref := hTotalPt + 6.0
 		if hWords > 1 {
-			hdrPref = math.Max(hMinPt+4.0, hTotalPt/1.8)
+			hdrPref = math.Min(hTotalPt+6.0, math.Max(hMinPt+5.0, hTotalPt/1.4))
 		}
 
 		bTotals := make([]float64, 0, len(parsedRows))
 		bMinPt := 0.0
+		bMaxPt := 0.0
 		maxChars := hChars
 		for _, row := range parsedRows {
 			if j < len(row) {
@@ -1473,6 +1706,9 @@ func ComputeTableColWeights(hdrCells []string, parsedRows [][]string, inLandscap
 				bTotals = append(bTotals, cTotal)
 				if cMin > bMinPt {
 					bMinPt = cMin
+				}
+				if cTotal > bMaxPt {
+					bMaxPt = cTotal
 				}
 				if cChars > maxChars {
 					maxChars = cChars
@@ -1485,16 +1721,18 @@ func ComputeTableColWeights(hdrCells []string, parsedRows [][]string, inLandscap
 			idx := int(float64(len(bTotals)-1) * 0.85)
 			bP85 = bTotals[idx]
 		}
+		bodyPref := math.Max(bP85, math.Min(bMaxPt*0.80, 180.0)) + 6.0
 
 		floorBase := 28.0
 		if maxChars <= 4 {
 			floorBase = 18.0
 		}
-		floorPt := math.Max(math.Max(hMinPt+4.0, bMinPt+4.0), floorBase)
-		prefPt := math.Max(math.Max(floorPt, hdrPref), bP85+6.0)
+		floorPt := math.Max(math.Max(hMinPt+5.0, bMinPt+5.0), floorBase)
+		prefPt := math.Max(math.Max(floorPt, hdrPref), bodyPref)
 
 		minPts[j] = floorPt
 		prefPts[j] = prefPt
+		natPts[j] = math.Max(prefPt, 24.0)
 	}
 
 	sumMin := 0.0
@@ -1505,20 +1743,41 @@ func ComputeTableColWeights(hdrCells []string, parsedRows [][]string, inLandscap
 	allocTextPts := make([]float64, ncols)
 	if sumMin <= totalTextPt {
 		extra := totalTextPt - sumMin
-		surplus := make([]float64, ncols)
-		sumSurplus := 0.0
+		needs := make([]float64, ncols)
+		sumNeed := 0.0
 		for j := 0; j < ncols; j++ {
-			s := math.Pow(math.Max(prefPts[j]-minPts[j], 0.0), 0.85)
-			surplus[j] = s
-			sumSurplus += s
+			nd := math.Max(prefPts[j]-minPts[j], 0.0)
+			needs[j] = nd
+			sumNeed += nd
 		}
-		if sumSurplus > 1e-6 {
+		if extra <= sumNeed {
+			surplus := make([]float64, ncols)
+			sumSurplus := 0.0
 			for j := 0; j < ncols; j++ {
-				allocTextPts[j] = minPts[j] + extra*(surplus[j]/sumSurplus)
+				s := math.Pow(needs[j], 0.85)
+				surplus[j] = s
+				sumSurplus += s
+			}
+			if sumSurplus > 1e-6 {
+				for j := 0; j < ncols; j++ {
+					allocTextPts[j] = minPts[j] + extra*(surplus[j]/sumSurplus)
+				}
+			} else {
+				for j := 0; j < ncols; j++ {
+					allocTextPts[j] = minPts[j] + extra/float64(ncols)
+				}
 			}
 		} else {
+			rem := extra - sumNeed
+			share := make([]float64, ncols)
+			sumShare := 0.0
 			for j := 0; j < ncols; j++ {
-				allocTextPts[j] = minPts[j] + extra/float64(ncols)
+				s := math.Pow(natPts[j], 0.75)
+				share[j] = s
+				sumShare += s
+			}
+			for j := 0; j < ncols; j++ {
+				allocTextPts[j] = prefPts[j] + rem*(share[j]/math.Max(sumShare, 1e-9))
 			}
 		}
 	} else {

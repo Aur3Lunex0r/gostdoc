@@ -587,3 +587,82 @@ group: "РИ-341003"
 	}
 }
 
+func TestTableNegativeMathAndBalancedExtraWeights(t *testing.T) {
+	// Direct math vs plain minus width checks (replaces old constant "XXXX" placeholder)
+	wPlain, _, _ := measureTableLinePt("−103,49", true, false)
+	wMath, _, _ := measureTableLinePt("$-103{,}49$", true, false)
+	wMathComma, _, _ := measureTableLinePt("$-115,04$", true, false)
+	wShort, _, _ := measureTableLinePt("$R$", false, true)
+	if wPlain < 39.0 || wPlain > 45.0 {
+		t.Errorf("unexpected width for plain −103,49: %.2f pt", wPlain)
+	}
+	if wMath < 39.0 || wMath > 45.0 {
+		t.Errorf("unexpected width for math $-103{,}49$: %.2f pt", wMath)
+	}
+	if wMathComma < 39.0 || wMathComma > 45.0 {
+		t.Errorf("unexpected width for math $-115,04$: %.2f pt", wMathComma)
+	}
+	if wShort > 12.0 {
+		t.Errorf("single-letter math $R$ overestimated: %.2f pt", wShort)
+	}
+
+	headers := []string{"Дистанция $R$, м", "$P_{rx}$, дБм", "$U$ (SMV-8,5), мкВ", "SNR, дБ", "Качество изображения"}
+	cases := []struct {
+		name string
+		rows [][]string
+	}{
+		{
+			name: "plain_minus",
+			rows: [][]string{
+				{"1,0", "−55,59", "38,27", "62,41", "Чёткое"},
+				{"2,0", "−67,91", "9,65", "50,09", "Чёткое"},
+				{"5,0", "−83,64", "1,60", "34,36", "Среднее"},
+				{"9,9", "−95,77", "0,57", "22,23", "Плохое"},
+				{"19,8", "−103,49", "0,43", "14,51", "Плохое / почти не видно"},
+				{"29,7", "−107,18", "0,42", "10,82", "Не видно (при $BW = 100$ МГц)"},
+				{"49,5", "−111,51", "0,42", "6,49", "Не видно"},
+				{"80,2", "−115,04", "0,40", "2,96", "Не видно"},
+				{"100,0", "В шуме", "0,40", "≤ 0", "Не видно"},
+			},
+		},
+		{
+			name: "math_minus",
+			rows: [][]string{
+				{"1,0", "$-55{,}59$", "38,27", "62,41", "Чёткое"},
+				{"2,0", "$-67{,}91$", "9,65", "50,09", "Чёткое"},
+				{"5,0", "$-83{,}64$", "1,60", "34,36", "Среднее"},
+				{"9,9", "$-95{,}77$", "0,57", "22,23", "Плохое"},
+				{"19,8", "$-103{,}49$", "0,43", "14,51", "Плохое / почти не видно"},
+				{"29,7", "$-107{,}18$", "0,42", "10,82", "Не видно (при $BW = 100$ МГц)"},
+				{"49,5", "$-111{,}51$", "0,42", "6,49", "Не видно"},
+				{"80,2", "$-115{,}04$", "0,40", "2,96", "Не видно"},
+				{"100,0", "В шуме", "0,40", "$\\le 0$", "Не видно"},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			weights := ComputeTableColWeights(headers, tc.rows, false)
+			if len(weights) != 5 {
+				t.Fatalf("expected 5 weights, got %d", len(weights))
+			}
+			sum := 0.0
+			for _, w := range weights {
+				sum += w
+			}
+			if sum < 0.995 || sum > 1.001 {
+				t.Errorf("weights must sum to ~0.999, got %.4f (%v)", sum, weights)
+			}
+			if weights[1] < 0.13 {
+				t.Errorf("col 2 ($P_{rx}$, дБм) too narrow for −115,04: %.4f (%v)", weights[1], weights)
+			}
+			if weights[2] > 0.25 {
+				t.Errorf("col 3 ($U$ (SMV-8,5), мкВ) bloated by winner-take-all extra dump: %.4f (%v)", weights[2], weights)
+			}
+			if weights[4] <= weights[2] || weights[4] <= weights[1] {
+				t.Errorf("col 5 (Качество изображения) should be widest: %v", weights)
+			}
+		})
+	}
+}
