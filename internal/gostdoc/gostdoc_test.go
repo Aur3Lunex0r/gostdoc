@@ -666,3 +666,172 @@ func TestTableNegativeMathAndBalancedExtraWeights(t *testing.T) {
 		})
 	}
 }
+
+func TestTableSemicolonMathWrapAndBareRefAutoNoun(t *testing.T) {
+	// 1. Inline math semicolon lists get \allowbreak outside brackets/parens/\left...\right/\text{}
+	if got := RenderBreakableMath(`1; 2; 5; 10; 20; 30; 50; 80; 100`); !strings.Contains(got, `1;\allowbreak 2;\allowbreak 5;`) || !strings.Contains(got, `80;\allowbreak 100`) {
+		t.Errorf("expected \\allowbreak after top-level semicolons in inline math, got: %s", got)
+	}
+	if got := RenderBreakableMath(`1;\;2;\;5`); !strings.Contains(got, `1;\allowbreak \;2;\allowbreak \;5`) {
+		t.Errorf("expected \\allowbreak before \\; in math list, got: %s", got)
+	}
+	if got := RenderBreakableMath(`h \in [0{,}025; 0{,}4]`); strings.Contains(got, `\allowbreak`) {
+		t.Errorf("must not insert \\allowbreak inside brackets [a; b], got: %s", got)
+	}
+	if got := RenderBreakableMath(`\left[1; 2\right]`); strings.Contains(got, `\allowbreak`) {
+		t.Errorf("must not insert \\allowbreak inside \\left...\\right, got: %s", got)
+	}
+	if got := RenderBreakableMath(`\text{a; b}`); strings.Contains(got, `\allowbreak`) {
+		t.Errorf("must not insert \\allowbreak inside \\text{...}, got: %s", got)
+	}
+
+	// 2. Width measurement counts post-semicolon math spacing and splits into wrap-friendly tokens
+	totPt, maxTokPt, _ := measureTableLinePt(`$1; 2; 5; 10; 20; 30; 50; 80; 100$`, true, false)
+	if totPt < 145.0 || totPt > 170.0 {
+		t.Errorf("unexpected total width for math list 1; 2; ...; 100: %.2f pt", totPt)
+	}
+	if maxTokPt > 25.0 {
+		t.Errorf("math semicolon list must tokenize per number, got maxTokPt=%.2f pt", maxTokPt)
+	}
+
+	// 3. Real Таблица 1 from screenshot: balanced columns, no overflow, bare @tbl: auto-noun
+	md := `---
+preset: none
+---
+
+# 1 Домашнее задание
+
+Данные для расчётов домашнего задания приведены в @tbl:hw1. См. также @fig:f1, на @fig:f1, из @app:a1, (@tbl:hw1).
+Повтор в таблице @tbl:hw1 и в таблицах @tbl:hw1 и @tbl:hw2.
+
+: Данные для расчётов домашнего задания {#tbl:hw1}
+| Обозначение | Описание | Значение |
+| --- | --- | --- |
+| $Res$, пиксели | Размер сетки экрана (количество пикселей по ширине и высоте) | $1920 \times 1080$ |
+| $f$, МГц | Скорость прорисовки пикселей на экране (пиксельная частота) | $148,5$ |
+| $f_H$, кГц | Скорость отрисовки строк экрана за секунду (строчная частота, ` + "`H-Sync`" + `) | $67,5$ |
+| $f_V$, Гц | Скорость отрисовки целых кадров за секунду (кадровая частота, ` + "`V-Sync`" + `) | $60$ |
+| $N_{\text{АКТ.ПКС}}$, пиксели | Длительность активной части строки | $1920$ |
+| $N_{\text{ГАШ.ПКС}}$, пиксели | Длительность строчного гасящего импульса (служебная пауза вне видимого экрана) | $280$ |
+| $N_{\text{ГАШ.СТР}}$, строки | Длительность кадрового гасящего импульса (служебные строки) | $45$ |
+| $P_{tx}$, дБм | Мощность сигнала утечки, излучаемая монитором | $-68$ |
+| $G_{\text{ВСЕНАПР}}$, дБи | Усиление простой антенны (приём со всех сторон) | $2,15$ |
+| $G_{\text{НАПР}}$, дБи | Усиление направленной антенны (приём сигнала с одной стороны) | $12$ |
+| $\Delta G$, дБ | На сколько $G_{\text{НАПР}}$ больше $G_{\text{ВСЕНАПР}}$ | $9,85$ |
+| $BW$, кГц | Ширина окна частот приёмника на прослушивании | $100$ |
+| $NF$, дБ | Сила собственного «шипения» приёмника (коэффициент шума) | $6$ |
+| $R$, м | Расстояние от монитора до приёмной антенны | $1; 2; 5; 10; 20; 30; 50; 80; 100$ |
+| $dF_1$, кГц | Полоса промежуточной частоты вольтметра (начальная) | $200$ |
+| $dF_2$, кГц | Полоса промежуточной частоты вольтметра (суженная) | $0,2$ |
+
+: Вторая таблица {#tbl:hw2}
+| A | B |
+| --- | --- |
+| 1 | 2 |
+
+![График](plot.png){#fig:f1}
+
+:::appendix А Справочные данные {#app:a1}
+Текст.
+:::
+`
+	tmpDir := t.TempDir()
+	// Minimal valid 1x1 PNG so image resolution succeeds in test
+	dummyPNG := []byte{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+		0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+		0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41,
+		0x54, 0x08, 0xd7, 0x63, 0xf8, 0xff, 0xff, 0x3f,
+		0x00, 0x05, 0xfe, 0x02, 0xfe, 0xdc, 0xcc, 0x59,
+		0xe7, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+		0x44, 0xae, 0x42, 0x60, 0x82,
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "plot.png"), dummyPNG, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tex, err := GenerateLatexFromString(md, tmpDir)
+	if err != nil {
+		t.Fatalf("GenerateLatexFromString failed: %v", err)
+	}
+	body := bodyOnly(t, tex)
+	for _, want := range []string{
+		`{таблице~1}`,
+		`{рисунок~1}`,
+		`{рисунке~1}`,
+		`{приложения~А}`,
+		`\hyperref[`,
+		`{таблица~1}`,
+		`{таблице 1}`,
+		`{таблицах 1}`,
+		`1;\allowbreak 2;\allowbreak 5;`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing expected output %q in:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, `таблице~таблице`) || strings.Contains(body, `и \hyperref[gost-ref-tbl-`) && strings.Contains(body, `{таблиц`) {
+		// Check specifically that the second ref after "и " did not get auto-nouned
+		if strings.Contains(body, `и \hyperref[gost-ref-tbl-2]{таблиц`) || strings.Contains(body, `и \hyperref[gost-ref-tbl-3]{таблиц`) {
+			t.Errorf("double or wrong noun inserted in:\n%s", body)
+		}
+	}
+	if idx := strings.Index(body, `\begin{longtable}{`); idx >= 0 {
+		end := strings.IndexByte(body[idx:], '\n')
+		if end > 0 {
+			t.Logf("Таблица 1 longtable: %s", body[idx:idx+end])
+		}
+	}
+	// Verify Таблица 1 column weights explicitly
+	t1Headers := []string{"Обозначение", "Описание", "Значение"}
+	t1Rows := [][]string{
+		{"$Res$, пиксели", "Размер сетки экрана (количество пикселей по ширине и высоте)", `$1920 \times 1080$`},
+		{"$f$, МГц", "Скорость прорисовки пикселей на экране (пиксельная частота)", "$148,5$"},
+		{"$f_H$, кГц", "Скорость отрисовки строк экрана за секунду (строчная частота, `H-Sync`)", "$67,5$"},
+		{"$f_V$, Гц", "Скорость отрисовки целых кадров за секунду (кадровая частота, `V-Sync`)", "$60$"},
+		{`$N_{\text{АКТ.ПКС}}$, пиксели`, "Длительность активной части строки", "$1920$"},
+		{`$N_{\text{ГАШ.ПКС}}$, пиксели`, "Длительность строчного гасящего импульса (служебная пауза вне видимого экрана)", "$280$"},
+		{`$N_{\text{ГАШ.СТР}}$, строки`, "Длительность кадрового гасящего импульса (служебные строки)", "$45$"},
+		{"$P_{tx}$, дБм", "Мощность сигнала утечки, излучаемая монитором", "$-68$"},
+		{`$G_{\text{ВСЕНАПР}}$, дБи`, "Усиление простой антенны (приём со всех сторон)", "$2,15$"},
+		{`$G_{\text{НАПР}}$, дБи`, "Усиление направленной антенны (приём сигнала с одной стороны)", "$12$"},
+		{`$\Delta G$, дБ`, `На сколько $G_{\text{НАПР}}$ больше $G_{\text{ВСЕНАПР}}$`, "$9,85$"},
+		{"$BW$, кГц", "Ширина окна частот приёмника на прослушивании", "$100$"},
+		{"$NF$, дБ", "Сила собственного «шипения» приёмника (коэффициент шума)", "$6$"},
+		{"$R$, м", "Расстояние от монитора до приёмной антенны", "$1; 2; 5; 10; 20; 30; 50; 80; 100$"},
+		{"$dF_1$, кГц", "Полоса промежуточной частоты вольтметра (начальная)", "$200$"},
+		{"$dF_2$, кГц", "Полоса промежуточной частоты вольтметра (суженная)", "$0,2$"},
+	}
+	w1 := ComputeTableColWeights(t1Headers, t1Rows, false)
+	t.Logf("Таблица 1 weights: %.4f (%.1fpt) | %.4f (%.1fpt) | %.4f (%.1fpt)",
+		w1[0], w1[0]*467.7-10.67, w1[1], w1[1]*467.7-10.67, w1[2], w1[2]*467.7-10.67)
+	if w1[0]*467.7-10.67 < 72.0 {
+		t.Errorf("col 1 too tight for $G_{\\text{ВСЕНАПР}}$, дБи: %.1fpt text", w1[0]*467.7-10.67)
+	}
+	if w1[2]*467.7-10.67 < 95.0 {
+		t.Errorf("col 3 too narrow for wrapped $1; 2; ...; 100$: %.1fpt text", w1[2]*467.7-10.67)
+	}
+}
+
+func TestGostNeedspacePreventsOneLineBlankPage(t *testing.T) {
+	// \gostNeedspace must:
+	// 1. skip empty pages (\pagetotal>\z@)
+	// 2. account for descender depth (\advance\dimen@ii-\pagedepth)
+	// 3. guard \break inside \ifdim\dimen@ii>2pt so an overflowing line pushed to the next page
+	//    never gets followed by an unconditional \break (causing a 1-line almost-blank page).
+	for _, must := range []string{
+		`\ifdim\pagetotal>\z@`,
+		`\advance\dimen@ii-\pagedepth`,
+		`\ifdim\dimen@ii>2pt`,
+		`\vfil\break`,
+	} {
+		if !strings.Contains(preambleGOSTCoreMacros, must) {
+			t.Errorf("expected %q in \\gostNeedspace definition:\n%s", must, preambleGOSTCoreMacros)
+		}
+	}
+	if strings.Contains(preambleGOSTCoreMacros, `\ifdim\dimen@ii>\z@ \vfil \fi`) {
+		t.Errorf("old broken \\gostNeedspace (unconditional \\break on overflow) must be removed")
+	}
+}
+

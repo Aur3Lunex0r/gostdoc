@@ -525,13 +525,136 @@ func PrepareLatexMath(expr string) string {
 	return out.String()
 }
 
+// insertInlineMathBreakPoints inserts \allowbreak after top-level `;` (and `,` followed by
+// whitespace) outside braces, \left...\right, parens/brackets, environments, and \text{...},
+// so inline math lists like $1; 2; 5; 10; 20; 30; 50; 80; 100$ wrap cleanly inside table cells.
+func insertInlineMathBreakPoints(expr string) string {
+	if !strings.ContainsAny(expr, ";,") {
+		return expr
+	}
+	n := len(expr)
+	var out strings.Builder
+	out.Grow(n + 32)
+	braceDepth := 0
+	parenDepth := 0
+	lrDepth := 0
+	envDepth := 0
+
+	for i := 0; i < n; {
+		ch := expr[i]
+		if ch == '\\' {
+			if i+1 < n && isASCIIAlpha(rune(expr[i+1])) {
+				start := i
+				i++
+				for i < n && isASCIIAlpha(rune(expr[i])) {
+					i++
+				}
+				cmd := expr[start:i]
+				switch cmd {
+				case `\left`:
+					lrDepth++
+				case `\right`:
+					if lrDepth > 0 {
+						lrDepth--
+					}
+				case `\begin`:
+					envDepth++
+				case `\end`:
+					if envDepth > 0 {
+						envDepth--
+					}
+				}
+				out.WriteString(cmd)
+				switch cmd {
+				case `\text`, `\mbox`, `\textrm`, `\textbf`, `\textit`, `\texttt`, `\textsf`, `\operatorname`:
+					for i < n && (expr[i] == ' ' || expr[i] == '\t') {
+						out.WriteByte(expr[i])
+						i++
+					}
+					if i < n && expr[i] == '{' {
+						d := 0
+						for i < n {
+							c := expr[i]
+							if c == '\\' && i+1 < n {
+								out.WriteByte(c)
+								out.WriteByte(expr[i+1])
+								i += 2
+								continue
+							}
+							if c == '{' {
+								d++
+							} else if c == '}' {
+								d--
+							}
+							out.WriteByte(c)
+							i++
+							if d == 0 {
+								break
+							}
+						}
+					}
+				}
+				continue
+			}
+			if i+1 < n {
+				out.WriteByte(ch)
+				out.WriteByte(expr[i+1])
+				i += 2
+				continue
+			}
+		}
+
+		switch ch {
+		case '{':
+			braceDepth++
+		case '}':
+			if braceDepth > 0 {
+				braceDepth--
+			}
+		case '(', '[':
+			parenDepth++
+		case ')', ']':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		}
+
+		if braceDepth == 0 && parenDepth == 0 && lrDepth == 0 && envDepth == 0 {
+			if ch == ';' || (ch == ',' && i+1 < n && (expr[i+1] == ' ' || expr[i+1] == '\t')) {
+				rest := strings.TrimLeft(expr[i+1:], " \t")
+				out.WriteByte(ch)
+				if rest != "" &&
+					!strings.HasPrefix(rest, `\allowbreak`) &&
+					!strings.HasPrefix(rest, `\linebreak`) &&
+					!strings.HasPrefix(rest, `\newline`) &&
+					!strings.HasPrefix(rest, `\right`) &&
+					!strings.HasPrefix(rest, `)`) &&
+					!strings.HasPrefix(rest, `]`) &&
+					!strings.HasPrefix(rest, `}`) {
+					if i+1 < n && (expr[i+1] == ' ' || expr[i+1] == '\t') {
+						out.WriteString(`\allowbreak`)
+					} else {
+						out.WriteString(`\allowbreak `)
+					}
+				}
+				i++
+				continue
+			}
+		}
+
+		out.WriteByte(ch)
+		i++
+	}
+	return out.String()
+}
+
 // RenderBreakableMath renders an inline or fallback display math expression that may contain
-// ultra-long (>=16-digit) integers via \seqsplit{...}.
+// ultra-long (>=16-digit) integers via \seqsplit{...} and allows wrapping at top-level `;`/`, `.
 func RenderBreakableMath(expr string) string {
 	trimmed := strings.TrimSpace(expr)
 	segs, ok := splitBreakableLongNumbers(trimmed)
 	if !ok {
-		return "$" + PrepareLatexMath(trimmed) + "$"
+		return "$" + insertInlineMathBreakPoints(PrepareLatexMath(trimmed)) + "$"
 	}
 
 	relTail := func(s string) bool {
@@ -579,7 +702,7 @@ func RenderBreakableMath(expr string) string {
 			out.WriteByte('}')
 			continue
 		}
-		norm := PrepareLatexMath(seg.text)
+		norm := insertInlineMathBreakPoints(PrepareLatexMath(seg.text))
 		if norm == "" {
 			continue
 		}

@@ -366,8 +366,10 @@ var (
 	bibStrip1Rx     = regexp.MustCompile(`^\[@?[A-Za-z0-9_:-]+\]\s*:?\s*`)
 	bibStrip2Rx     = regexp.MustCompile(`^\d+\.\s+`)
 	bibStrip3Rx     = regexp.MustCompile(`^\{#[A-Za-z0-9_:-]+\}\s*`)
-	bibStrip4Rx     = regexp.MustCompile(`\s*\{#[A-Za-z0-9_:-]+\}\s*$`)
-	bibStrip5Rx     = regexp.MustCompile(`^@[A-Za-z0-9_:-]+\s*:\s*`)
+	bibStrip4Rx       = regexp.MustCompile(`\s*\{#[A-Za-z0-9_:-]+\}\s*$`)
+	bibStrip5Rx       = regexp.MustCompile(`^@[A-Za-z0-9_:-]+\s*:\s*`)
+	prevBareRefPrepRx = regexp.MustCompile(`(?i)(?:^|[\s(\[«"])(см\.|в|во|на|по|к|ко|из|до|от|для|без|о|об|с|со|над|под)(?:\s+также)?\s+$`)
+	prevParenRefRx    = regexp.MustCompile(`[\(\[]$`)
 )
 
 func polishAndLinkPlain(plain string, refs *RefRegistry, doPolish, autoLink, linkURLs, bindPreps bool) string {
@@ -482,12 +484,60 @@ func polishAndLinkPlain(plain string, refs *RefRegistry, doPolish, autoLink, lin
 			{"app", appExplRx},
 			{"lst", lstExplRx},
 		}
+		autoNounForBareRef := func(kind, before string) string {
+			prep := ""
+			if pm := prevBareRefPrepRx.FindStringSubmatch(before); pm != nil {
+				prep = strings.ToLower(pm[1])
+			} else if prevParenRefRx.MatchString(before) {
+				prep = "("
+			} else {
+				return ""
+			}
+			var nom, gen, dat, acc, inst, loc string
+			switch kind {
+			case "tbl":
+				nom, gen, dat, acc, inst, loc = "таблица", "таблицы", "таблице", "таблицу", "таблицей", "таблице"
+			case "fig":
+				nom, gen, dat, acc, inst, loc = "рисунок", "рисунка", "рисунку", "рисунок", "рисунком", "рисунке"
+			case "lst":
+				nom, gen, dat, acc, inst, loc = "листинг", "листинга", "листингу", "листинг", "листингом", "листинге"
+			case "app":
+				nom, gen, dat, acc, inst, loc = "приложение", "приложения", "приложению", "приложение", "приложением", "приложении"
+			case "sec":
+				nom, gen, dat, acc, inst, loc = "раздел", "раздела", "разделу", "раздел", "разделом", "разделе"
+			default:
+				return ""
+			}
+			switch prep {
+			case "в", "во", "о", "об":
+				return loc + string(NBSP)
+			case "на":
+				if kind == "fig" {
+					return loc + string(NBSP)
+				}
+				return acc + string(NBSP)
+			case "к", "ко", "по":
+				return dat + string(NBSP)
+			case "из", "до", "от", "для", "без":
+				return gen + string(NBSP)
+			case "с", "со", "над", "под":
+				return inst + string(NBSP)
+			case "см.":
+				return acc + string(NBSP)
+			case "(":
+				return nom + string(NBSP)
+			default:
+				return ""
+			}
+		}
+
 		for _, sp := range explSpecs {
 			var out strings.Builder
 			out.Grow(len(cur))
 			last := 0
 			for _, m := range sp.rx.FindAllStringSubmatchIndex(cur, -1) {
-				out.WriteString(cur[last:m[0]])
+				before := cur[last:m[0]]
+				out.WriteString(before)
 				pre := ""
 				if m[2] >= 0 && m[3] >= 0 {
 					pre = cur[m[2]:m[3]]
@@ -495,6 +545,9 @@ func polishAndLinkPlain(plain string, refs *RefRegistry, doPolish, autoLink, lin
 				key := cur[m[4]:m[5]]
 				if val, ok := refs.LookupValue(sp.kind, key); ok {
 					lbl, hasLbl := refs.LookupLabel(sp.kind, key)
+					if pre == "" {
+						pre = autoNounForBareRef(sp.kind, before)
+					}
 					out.WriteString(makeLink(lbl, hasLbl, pre+val))
 				} else {
 					out.WriteString(cur[m[0]:m[1]])
@@ -1348,11 +1401,18 @@ func sumStyledWidth(items []styledChar) float64 {
 }
 
 func appendMathStyledChars(expr string, scale float64, out *[]styledChar) {
+	appendMathStyledCharsMode(expr, scale, false, out)
+}
+
+func appendMathStyledCharsMode(expr string, scale float64, preserveSpace bool, out *[]styledChar) {
 	i := 0
 	n := len(expr)
 	for i < n {
 		r, sz := utf8.DecodeRuneInString(expr[i:])
 		if unicode.IsSpace(r) {
+			if preserveSpace {
+				*out = append(*out, styledChar{ch: ' ', w: 3.8 * scale})
+			}
 			i += sz
 			continue
 		}
@@ -1361,14 +1421,14 @@ func appendMathStyledChars(expr string, scale float64, out *[]styledChar) {
 			if grp == "," {
 				*out = append(*out, styledChar{ch: ',', w: 3.4 * scale})
 			} else {
-				appendMathStyledChars(grp, scale, out)
+				appendMathStyledCharsMode(grp, scale, preserveSpace, out)
 			}
 			i = ni
 			continue
 		}
 		if r == '^' || r == '_' {
 			grp, ni := parseMathGroupRaw(expr, i+1)
-			appendMathStyledChars(grp, scale*0.72, out)
+			appendMathStyledCharsMode(grp, scale*0.76, false, out)
 			i = ni
 			continue
 		}
@@ -1405,12 +1465,13 @@ func appendMathStyledChars(expr string, scale float64, out *[]styledChar) {
 			cmd := expr[i+1 : j]
 			i = j
 			switch cmd {
-			case "text", "mathrm", "mathbf", "mathit", "mathsf", "operatorname", "mathbb", "mathcal", "boldsymbol":
+			case "text", "textrm", "textbf", "textit", "mbox", "mathrm", "mathbf", "mathit", "mathsf", "operatorname", "mathbb", "mathcal", "boldsymbol":
 				for i < n && (expr[i] == ' ' || expr[i] == '\t') {
 					i++
 				}
 				grp, ni := parseMathGroupRaw(expr, i)
-				appendMathStyledChars(grp, scale, out)
+				textSpaces := cmd == "text" || cmd == "textrm" || cmd == "textbf" || cmd == "textit" || cmd == "mbox"
+				appendMathStyledCharsMode(grp, scale, textSpaces, out)
 				i = ni
 			case "frac", "dfrac", "tfrac":
 				for i < n && (expr[i] == ' ' || expr[i] == '\t') {
@@ -1478,6 +1539,20 @@ func appendMathStyledChars(expr string, scale float64, out *[]styledChar) {
 		}
 		if r == '-' {
 			*out = append(*out, styledChar{ch: MinusChar, w: 7.0 * scale})
+			i += sz
+			continue
+		}
+		if !preserveSpace && scale >= 0.99 && r == ';' {
+			*out = append(*out, styledChar{ch: ';', w: 3.8 * scale})
+			if i+sz < n {
+				*out = append(*out, styledChar{ch: ' ', w: 3.5})
+			}
+			i += sz
+			continue
+		}
+		if !preserveSpace && scale >= 0.99 && r == ',' && i+sz < n && (expr[i+sz] == ' ' || expr[i+sz] == '\t') {
+			*out = append(*out, styledChar{ch: ',', w: 3.8 * scale})
+			*out = append(*out, styledChar{ch: ' ', w: 3.0})
 			i += sz
 			continue
 		}
@@ -1631,7 +1706,7 @@ func measureTableLinePt(raw string, allowMono, isHeader bool) (float64, float64,
 			} else if isHeader {
 				effTokPt = math.Min(fullPt, 108.0)
 			} else {
-				effTokPt = math.Min(fullPt, 82.0)
+				effTokPt = math.Min(fullPt, 96.0)
 			}
 		}
 
@@ -2653,18 +2728,24 @@ const preambleGOSTCoreMacros = `% Reusable measurement box for GOST 7.32 auto-wr
 \renewcommand{\@makefntext}[1]{%
   \parindent 1.25cm\noindent\hspace*{1.25cm}\@makefnmark\hspace{0.25em}#1%
 }
-% Exact space guard without leaving stretchable glue / negative penalties on the MVL
+% Exact space guard without leaving stretchable glue / negative penalties on the MVL.
+% Never emit \break when already overflowing (\pagetotal + \pagedepth >= \pagegoal),
+% otherwise TeX carries the overflowing line onto the next page and then breaks it immediately,
+% leaving a nearly blank page with a single orphaned line.
 \newcommand{\gostNeedspace}[1]{%
   \par
   \ifdim\pagegoal<\maxdimen
-    \begingroup
-      \setlength{\dimen@}{#1}%
-      \dimen@ii\pagegoal \advance\dimen@ii-\pagetotal
-      \ifdim\dimen@ii<\dimen@
-        \ifdim\dimen@ii>\z@ \vfil \fi
-        \break
-      \fi
-    \endgroup
+    \ifdim\pagetotal>\z@
+      \begingroup
+        \setlength{\dimen@}{#1}%
+        \dimen@ii\pagegoal \advance\dimen@ii-\pagetotal \advance\dimen@ii-\pagedepth
+        \ifdim\dimen@ii>2pt
+          \ifdim\dimen@ii<\dimen@
+            \vfil\break
+          \fi
+        \fi
+      \endgroup
+    \fi
   \fi
 }
 \newcommand{\gostToc}{%
