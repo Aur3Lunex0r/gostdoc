@@ -835,3 +835,108 @@ func TestGostNeedspacePreventsOneLineBlankPage(t *testing.T) {
 	}
 }
 
+func TestInlineMathVectorsBarePluralRefsAndDisplaySkips(t *testing.T) {
+	// 1. Multi-element inline math vectors from screenshot page 7 (1.2) must wrap after `;`
+	vectors := []struct {
+		in   string
+		want string
+	}{
+		{`L_{\text{с}} = [72; 72; 67; 62; 59]`, `72;\allowbreak 72;\allowbreak 67;\allowbreak 62;\allowbreak 59`},
+		{`L_{\text{ш}} = [15,4; 14,1; 12,3; 10,0; 8,0]`, `15,4;\allowbreak 14,1;\allowbreak 12,3;`},
+		{`q_i = [42,4; 39,4; 31,6; 24,6; 19,3]`, `42,4;\allowbreak 39,4;\allowbreak 31,6;`},
+		{`Q_i = [24,15; 25,95; 21,71; 17,95; 14,60]`, `24,15;\allowbreak 25,95;\allowbreak 21,71;`},
+		{`a_{\text{огр}} = [22,1; 26,4; 32,8; 35,0; 38,0]`, `22,1;\allowbreak 26,4;\allowbreak 32,8;`},
+		{`Q_i = [6,45; 9,05; 2,91; -1,55; -5,34]`, `6,45;\allowbreak 9,05;\allowbreak 2,91;\allowbreak -1,55;\allowbreak -5,34`},
+		{`\left[15,4; 14,1; 12,3; 10,0; 8,0\right]`, `[15,4;\allowbreak 14,1;\allowbreak 12,3;\allowbreak 10,0;\allowbreak 8,0]`},
+	}
+	for _, tc := range vectors {
+		got := RenderBreakableMath(tc.in)
+		if !strings.Contains(got, tc.want) {
+			t.Errorf("RenderBreakableMath(%q) = %q, want substring %q", tc.in, got, tc.want)
+		}
+	}
+	// Short 2-element intervals, \text{...}, and tall \left...\right must stay untouched
+	for _, keep := range []string{
+		`h \in [0{,}025; 0{,}4]`,
+		`\left[1; 2\right]`,
+		`\text{a; b}`,
+		`f(x_1, x_2)`,
+	} {
+		if got := RenderBreakableMath(keep); strings.Contains(got, `\allowbreak`) {
+			t.Errorf("must not break short/protected inline math %q, got: %s", keep, got)
+		}
+	}
+	tall := `W = \left[1 - \exp\left(-\frac{11 \cdot 0,7213}{1 + 0,7 \cdot 0,7213}\right)\right]`
+	if got := RenderBreakableMath(tall); !strings.Contains(got, `\left[`) || !strings.Contains(got, `\right]`) {
+		t.Errorf("must preserve \\left[...\\right] around tall fraction/exp, got: %s", got)
+	}
+
+	// 2. Multi-word & plural bare cross-ref auto-nouns (по данным таблиц 1 и 2, по формулам (2) и (1))
+	md := `---
+preset: none
+---
+
+# 1 Расчёт
+
+По данным @tbl:t1 и @tbl:t2, а также по данным @tbl:t1 и согласно @tbl:t2.
+Повтор: по данным таблиц @tbl:t1 и @tbl:t2.
+Расчёт по @eq:e1, по (@eq:e2) и (@eq:e1), а также по формуле (@eq:e1).
+В скобках (@eq:e2).
+
+$$x = 1$$ {#eq:e1}
+
+$$y = 2$$ {#eq:e2}
+
+: Первая {#tbl:t1}
+| A | B |
+| --- | --- |
+| 1 | 2 |
+
+: Вторая {#tbl:t2}
+| C | D |
+| --- | --- |
+| 3 | 4 |
+`
+	tex, err := GenerateLatexFromString(md, t.TempDir())
+	if err != nil {
+		t.Fatalf("GenerateLatexFromString failed: %v", err)
+	}
+	body := bodyOnly(t, tex)
+	for _, want := range []string{
+		`{таблиц~1}`,
+		`{таблицы~1}`,
+		`{таблице~2}`,
+		`{таблиц 1}`,
+		`{формуле~(1)}`,
+		`{формулам~(2)}`,
+		`{формуле (1)}`,
+		`В скобках \hyperref[gost-ref-eq-3]{(2)}`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("expected %q in rendered body:\n%s", want, body)
+		}
+	}
+	for _, bad := range []string{
+		`{таблиц~таблиц`,
+		`{формуле~формуле`,
+		`{формула~(2)}`,
+		`и \hyperref[gost-ref-tbl-5]{таблиц`,
+		`и \hyperref[gost-ref-eq-2]{формул`,
+	} {
+		if strings.Contains(body, bad) {
+			t.Errorf("unexpected duplicate/wrong auto-noun %q in:\n%s", bad, body)
+		}
+	}
+
+	// 3. Display equation skips must be hooked into \normalsize so extarticle doesn't reset them to 12pt/7pt
+	for _, must := range []string{
+		`\g@addto@macro\normalsize`,
+		`\setlength{\abovedisplayskip}{0.85\baselineskip`,
+		`\setlength{\belowdisplayskip}{0.85\baselineskip`,
+		`\setlength{\belowdisplayshortskip}{0.65\baselineskip`,
+	} {
+		if !strings.Contains(preambleSpacing, must) {
+			t.Errorf("expected %q in preambleSpacing:\n%s", must, preambleSpacing)
+		}
+	}
+}

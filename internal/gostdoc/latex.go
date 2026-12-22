@@ -368,8 +368,9 @@ var (
 	bibStrip3Rx     = regexp.MustCompile(`^\{#[A-Za-z0-9_:-]+\}\s*`)
 	bibStrip4Rx       = regexp.MustCompile(`\s*\{#[A-Za-z0-9_:-]+\}\s*$`)
 	bibStrip5Rx       = regexp.MustCompile(`^@[A-Za-z0-9_:-]+\s*:\s*`)
-	prevBareRefPrepRx = regexp.MustCompile(`(?i)(?:^|[\s(\[«"])(см\.|в|во|на|по|к|ко|из|до|от|для|без|о|об|с|со|над|под)(?:\s+также)?\s+$`)
+	prevBareRefPrepRx = regexp.MustCompile(`(?i)(?:^|[\s(\[«"])(по\s+данным|из\s+данных|на\s+основе|на\s+основании|в\s+соответствии\s+с|согласно|см\.|в|во|на|по|к|ко|из|до|от|для|без|о|об|с|со|над|под)(?:\s+также)?\s+$`)
 	prevParenRefRx    = regexp.MustCompile(`[\(\[]$`)
+	nextSameRefSepRx  = regexp.MustCompile(`(?i)^\s*(?:,|и|или|[–—-])\s*\(?@([a-z]+):`)
 )
 
 func polishAndLinkPlain(plain string, refs *RefRegistry, doPolish, autoLink, linkURLs, bindPreps bool) string {
@@ -450,13 +451,91 @@ func polishAndLinkPlain(plain string, refs *RefRegistry, doPolish, autoLink, lin
 	}
 
 	if refs != nil {
+		autoNounForBareRef := func(kind, before, after string) string {
+			prep := ""
+			if pm := prevBareRefPrepRx.FindStringSubmatch(before); pm != nil {
+				prep = strings.Join(strings.Fields(strings.ToLower(pm[1])), " ")
+			} else if kind != "eq" && prevParenRefRx.MatchString(before) {
+				prep = "("
+			} else {
+				return ""
+			}
+			plural := false
+			if nm := nextSameRefSepRx.FindStringSubmatch(after); nm != nil && strings.ToLower(nm[1]) == kind {
+				plural = true
+			}
+			var nom, gen, dat, acc, inst, loc string
+			switch kind {
+			case "tbl":
+				if plural {
+					nom, gen, dat, acc, inst, loc = "таблицы", "таблиц", "таблицам", "таблицы", "таблицами", "таблицах"
+				} else {
+					nom, gen, dat, acc, inst, loc = "таблица", "таблицы", "таблице", "таблицу", "таблицей", "таблице"
+				}
+			case "fig":
+				if plural {
+					nom, gen, dat, acc, inst, loc = "рисунки", "рисунков", "рисункам", "рисунки", "рисунками", "рисунках"
+				} else {
+					nom, gen, dat, acc, inst, loc = "рисунок", "рисунка", "рисунку", "рисунок", "рисунком", "рисунке"
+				}
+			case "lst":
+				if plural {
+					nom, gen, dat, acc, inst, loc = "листинги", "листингов", "листингам", "листинги", "листингами", "листингах"
+				} else {
+					nom, gen, dat, acc, inst, loc = "листинг", "листинга", "листингу", "листинг", "листингом", "листинге"
+				}
+			case "app":
+				if plural {
+					nom, gen, dat, acc, inst, loc = "приложения", "приложений", "приложениям", "приложения", "приложениями", "приложениях"
+				} else {
+					nom, gen, dat, acc, inst, loc = "приложение", "приложения", "приложению", "приложение", "приложением", "приложении"
+				}
+			case "sec":
+				if plural {
+					nom, gen, dat, acc, inst, loc = "разделы", "разделов", "разделам", "разделы", "разделами", "разделах"
+				} else {
+					nom, gen, dat, acc, inst, loc = "раздел", "раздела", "разделу", "раздел", "разделом", "разделе"
+				}
+			case "eq":
+				if plural {
+					nom, gen, dat, acc, inst, loc = "формулы", "формул", "формулам", "формулы", "формулами", "формулах"
+				} else {
+					nom, gen, dat, acc, inst, loc = "формула", "формулы", "формуле", "формулу", "формулой", "формуле"
+				}
+			default:
+				return ""
+			}
+			switch prep {
+			case "в", "во", "о", "об":
+				return loc + string(NBSP)
+			case "на":
+				if kind == "fig" {
+					return loc + string(NBSP)
+				}
+				return acc + string(NBSP)
+			case "к", "ко", "по", "согласно":
+				return dat + string(NBSP)
+			case "из", "до", "от", "для", "без", "по данным", "из данных", "на основе", "на основании":
+				return gen + string(NBSP)
+			case "с", "со", "над", "под", "в соответствии с":
+				return inst + string(NBSP)
+			case "см.":
+				return acc + string(NBSP)
+			case "(":
+				return nom + string(NBSP)
+			default:
+				return ""
+			}
+		}
+
 		// 1. Explicit GOST-MD cross-references (@eq:, @fig:, @tbl:, @sec:, @app:, @lst:)
 		for _, eqRx := range []*regexp.Regexp{eqExplParenRx, eqExplBareRx} {
 			var out strings.Builder
 			out.Grow(len(cur))
 			last := 0
 			for _, m := range eqRx.FindAllStringSubmatchIndex(cur, -1) {
-				out.WriteString(cur[last:m[0]])
+				before := cur[last:m[0]]
+				out.WriteString(before)
 				pre := ""
 				if m[2] >= 0 && m[3] >= 0 {
 					pre = cur[m[2]:m[3]]
@@ -464,6 +543,9 @@ func polishAndLinkPlain(plain string, refs *RefRegistry, doPolish, autoLink, lin
 				key := cur[m[4]:m[5]]
 				if val, ok := refs.Eq[key]; ok {
 					lbl, hasLbl := refs.LblEq[key]
+					if pre == "" {
+						pre = autoNounForBareRef("eq", before, cur[m[1]:])
+					}
 					out.WriteString(makeLink(lbl, hasLbl, pre+val))
 				} else {
 					out.WriteString(cur[m[0]:m[1]])
@@ -484,52 +566,6 @@ func polishAndLinkPlain(plain string, refs *RefRegistry, doPolish, autoLink, lin
 			{"app", appExplRx},
 			{"lst", lstExplRx},
 		}
-		autoNounForBareRef := func(kind, before string) string {
-			prep := ""
-			if pm := prevBareRefPrepRx.FindStringSubmatch(before); pm != nil {
-				prep = strings.ToLower(pm[1])
-			} else if prevParenRefRx.MatchString(before) {
-				prep = "("
-			} else {
-				return ""
-			}
-			var nom, gen, dat, acc, inst, loc string
-			switch kind {
-			case "tbl":
-				nom, gen, dat, acc, inst, loc = "таблица", "таблицы", "таблице", "таблицу", "таблицей", "таблице"
-			case "fig":
-				nom, gen, dat, acc, inst, loc = "рисунок", "рисунка", "рисунку", "рисунок", "рисунком", "рисунке"
-			case "lst":
-				nom, gen, dat, acc, inst, loc = "листинг", "листинга", "листингу", "листинг", "листингом", "листинге"
-			case "app":
-				nom, gen, dat, acc, inst, loc = "приложение", "приложения", "приложению", "приложение", "приложением", "приложении"
-			case "sec":
-				nom, gen, dat, acc, inst, loc = "раздел", "раздела", "разделу", "раздел", "разделом", "разделе"
-			default:
-				return ""
-			}
-			switch prep {
-			case "в", "во", "о", "об":
-				return loc + string(NBSP)
-			case "на":
-				if kind == "fig" {
-					return loc + string(NBSP)
-				}
-				return acc + string(NBSP)
-			case "к", "ко", "по":
-				return dat + string(NBSP)
-			case "из", "до", "от", "для", "без":
-				return gen + string(NBSP)
-			case "с", "со", "над", "под":
-				return inst + string(NBSP)
-			case "см.":
-				return acc + string(NBSP)
-			case "(":
-				return nom + string(NBSP)
-			default:
-				return ""
-			}
-		}
 
 		for _, sp := range explSpecs {
 			var out strings.Builder
@@ -546,7 +582,7 @@ func polishAndLinkPlain(plain string, refs *RefRegistry, doPolish, autoLink, lin
 				if val, ok := refs.LookupValue(sp.kind, key); ok {
 					lbl, hasLbl := refs.LookupLabel(sp.kind, key)
 					if pre == "" {
-						pre = autoNounForBareRef(sp.kind, before)
+						pre = autoNounForBareRef(sp.kind, before, cur[m[1]:])
 					}
 					out.WriteString(makeLink(lbl, hasLbl, pre+val))
 				} else {
@@ -2796,11 +2832,16 @@ const preambleGOSTCoreMacros = `% Reusable measurement box for GOST 7.32 auto-wr
 
 const preambleSpacing = `\onehalfspacing
 
-% Equation spacing (GOST 7.32-2017 p. 6.8.1: at least one free line above and below display formulas)
-\setlength{\abovedisplayskip}{1\baselineskip}
-\setlength{\belowdisplayskip}{1\baselineskip}
-\setlength{\abovedisplayshortskip}{0.75\baselineskip}
-\setlength{\belowdisplayshortskip}{0.75\baselineskip}`
+% Equation spacing (GOST 7.32-2017 p. 6.8.1: at least one free line above and below display formulas).
+% Hooked into \normalsize because extarticle's \normalsize resets display skips at \begin{document}.
+\makeatletter
+\g@addto@macro\normalsize{%
+  \setlength{\abovedisplayskip}{0.85\baselineskip plus 0.1\baselineskip}%
+  \setlength{\belowdisplayskip}{0.85\baselineskip plus 0.1\baselineskip}%
+  \setlength{\abovedisplayshortskip}{0.65\baselineskip plus 0.1\baselineskip}%
+  \setlength{\belowdisplayshortskip}{0.65\baselineskip plus 0.1\baselineskip}%
+}
+\makeatother`
 
 const preambleFastPDF = `\AtBeginDocument{\special{dvipdfmx:config z 1}}`
 

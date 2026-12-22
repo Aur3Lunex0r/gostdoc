@@ -525,20 +525,229 @@ func PrepareLatexMath(expr string) string {
 	return out.String()
 }
 
-// insertInlineMathBreakPoints inserts \allowbreak after top-level `;` (and `,` followed by
-// whitespace) outside braces, \left...\right, parens/brackets, environments, and \text{...},
-// so inline math lists like $1; 2; 5; 10; 20; 30; 50; 80; 100$ wrap cleanly inside table cells.
+// insertInlineMathBreakPoints inserts \allowbreak after `;` (and `,` followed by whitespace)
+// at top level and inside multi-element vector/list groups `[...; ...; ...]` or `(...; ...; ...)`,
+// outside braces, environments, `\text{...}`, and short 2-element intervals like `[0{,}025; 0{,}4]`.
+// For flat multi-semicolon `\left[...\right]` / `\left(...\right)` lists with no tall constructs,
+// outer `\left`/`\right` are downgraded to plain delimiters so TeX can wrap them across lines.
 func insertInlineMathBreakPoints(expr string) string {
 	if !strings.ContainsAny(expr, ";,") {
 		return expr
 	}
 	n := len(expr)
+
+	isTextWrapCmd := func(cmd string) bool {
+		switch cmd {
+		case `\text`, `\mbox`, `\textrm`, `\textbf`, `\textit`, `\texttt`, `\textsf`, `\operatorname`:
+			return true
+		}
+		return false
+	}
+	isTallMathCmd := func(cmd string) bool {
+		switch cmd {
+		case `\frac`, `\dfrac`, `\tfrac`, `\cfrac`, `\sum`, `\prod`, `\int`, `\oint`, `\sqrt`,
+			`\binom`, `\begin`, `\overline`, `\underline`, `\widehat`, `\widetilde`,
+			`\overbrace`, `\underbrace`, `\overset`, `\underset`, `\stackrel`:
+			return true
+		}
+		return false
+	}
+	skipBracedArg := func(i int) int {
+		for i < n && (expr[i] == ' ' || expr[i] == '\t') {
+			i++
+		}
+		if i < n && expr[i] == '{' {
+			d := 0
+			for i < n {
+				c := expr[i]
+				if c == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if c == '{' {
+					d++
+				} else if c == '}' {
+					d--
+				}
+				i++
+				if d == 0 {
+					break
+				}
+			}
+		}
+		return i
+	}
+
+	type delimFrame struct {
+		openPos     int // index of `[` or `(` (or `\` of `\left`)
+		delimChar   byte
+		isLR        bool
+		semi        int
+		spacedComma int
+		hasTall     bool
+	}
+	allowOpen := make(map[int]bool)
+	dropLR := make(map[int]bool)
+
+	// Pass 1: find bracket/paren groups that represent multi-element lists/vectors.
+	var stack []delimFrame
+	braceDepth := 0
+	envDepth := 0
+	for i := 0; i < n; {
+		ch := expr[i]
+		if ch == '\\' {
+			if i+1 < n && isASCIIAlpha(rune(expr[i+1])) {
+				start := i
+				i++
+				for i < n && isASCIIAlpha(rune(expr[i])) {
+					i++
+				}
+				cmd := expr[start:i]
+				if isTextWrapCmd(cmd) {
+					i = skipBracedArg(i)
+					continue
+				}
+				if cmd == `\begin` {
+					if len(stack) > 0 {
+						stack[len(stack)-1].hasTall = true
+					}
+					envDepth++
+					continue
+				}
+				if cmd == `\end` {
+					if envDepth > 0 {
+						envDepth--
+					}
+					continue
+				}
+				if len(stack) > 0 && isTallMathCmd(cmd) {
+					stack[len(stack)-1].hasTall = true
+				}
+				if braceDepth == 0 && envDepth == 0 {
+					if cmd == `\left` {
+						j := i
+						for j < n && (expr[j] == ' ' || expr[j] == '\t') {
+							j++
+						}
+						if j < n && (expr[j] == '[' || expr[j] == '(') {
+							stack = append(stack, delimFrame{
+								openPos:   start,
+								delimChar: expr[j],
+								isLR:      true,
+							})
+							i = j + 1
+							continue
+						}
+						stack = append(stack, delimFrame{openPos: start, delimChar: 0, isLR: true})
+						continue
+					}
+					if cmd == `\right` {
+						j := i
+						for j < n && (expr[j] == ' ' || expr[j] == '\t') {
+							j++
+						}
+						var closeChar byte
+						closeEnd := j
+						if j < n && (expr[j] == ']' || expr[j] == ')') {
+							closeChar = expr[j]
+							closeEnd = j + 1
+						}
+						if len(stack) > 0 {
+							f := stack[len(stack)-1]
+							stack = stack[:len(stack)-1]
+							match := f.isLR && ((f.delimChar == '[' && closeChar == ']') || (f.delimChar == '(' && closeChar == ')'))
+							if match {
+								isMulti := f.semi >= 2 || (f.spacedComma >= 2 && j-f.openPos >= 18)
+								if isMulti && !f.hasTall {
+									allowOpen[f.openPos] = true
+									dropLR[f.openPos] = true
+									dropLR[start] = true
+								}
+							}
+							if f.hasTall && len(stack) > 0 {
+								stack[len(stack)-1].hasTall = true
+							}
+						}
+						i = closeEnd
+						continue
+					}
+				}
+				continue
+			}
+			if i+1 < n {
+				i += 2
+				continue
+			}
+		}
+
+		switch ch {
+		case '{':
+			braceDepth++
+		case '}':
+			if braceDepth > 0 {
+				braceDepth--
+			}
+		case '[', '(':
+			if braceDepth == 0 && envDepth == 0 {
+				stack = append(stack, delimFrame{openPos: i, delimChar: ch})
+			}
+		case ']', ')':
+			if braceDepth == 0 && envDepth == 0 && len(stack) > 0 {
+				want := byte('[')
+				if ch == ')' {
+					want = '('
+				}
+				matchIdx := -1
+				for k := len(stack) - 1; k >= 0; k-- {
+					if !stack[k].isLR && stack[k].delimChar == want {
+						matchIdx = k
+						break
+					}
+					if stack[k].isLR {
+						break
+					}
+				}
+				if matchIdx >= 0 {
+					f := stack[matchIdx]
+					stack = stack[:matchIdx]
+					isMulti := f.semi >= 2 || (f.spacedComma >= 2 && i-f.openPos >= 18)
+					if isMulti {
+						allowOpen[f.openPos] = true
+					}
+					if f.hasTall && len(stack) > 0 {
+						stack[len(stack)-1].hasTall = true
+					}
+				}
+			}
+		case ';':
+			if braceDepth == 0 && envDepth == 0 && len(stack) > 0 {
+				stack[len(stack)-1].semi++
+			}
+		case ',':
+			if braceDepth == 0 && envDepth == 0 && len(stack) > 0 && i+1 < n && (expr[i+1] == ' ' || expr[i+1] == '\t') {
+				stack[len(stack)-1].spacedComma++
+			}
+		}
+		i++
+	}
+
+	// Pass 2: emit expression with \allowbreak at top level and inside multi-element groups.
 	var out strings.Builder
 	out.Grow(n + 32)
-	braceDepth := 0
-	parenDepth := 0
-	lrDepth := 0
-	envDepth := 0
+	braceDepth = 0
+	envDepth = 0
+	lrBlockDepth := 0
+	var allowStack []struct {
+		delimChar byte
+		isLR      bool
+		allow     bool
+	}
+	inBreakableGroup := func() bool {
+		if len(allowStack) == 0 {
+			return true
+		}
+		return allowStack[len(allowStack)-1].allow
+	}
 
 	for i := 0; i < n; {
 		ch := expr[i]
@@ -550,50 +759,68 @@ func insertInlineMathBreakPoints(expr string) string {
 					i++
 				}
 				cmd := expr[start:i]
-				switch cmd {
-				case `\left`:
-					lrDepth++
-				case `\right`:
-					if lrDepth > 0 {
-						lrDepth--
-					}
-				case `\begin`:
+				if isTextWrapCmd(cmd) {
+					out.WriteString(cmd)
+					end := skipBracedArg(i)
+					out.WriteString(expr[i:end])
+					i = end
+					continue
+				}
+				if cmd == `\begin` {
 					envDepth++
-				case `\end`:
+					out.WriteString(cmd)
+					continue
+				}
+				if cmd == `\end` {
 					if envDepth > 0 {
 						envDepth--
 					}
+					out.WriteString(cmd)
+					continue
+				}
+				if braceDepth == 0 && envDepth == 0 && cmd == `\left` {
+					if dropLR[start] {
+						allowStack = append(allowStack, struct {
+							delimChar byte
+							isLR      bool
+							allow     bool
+						}{delimChar: '[', isLR: true, allow: true})
+						// Wait for the actual delimiter byte (`[` or `(`) without emitting \left
+						for i < n && (expr[i] == ' ' || expr[i] == '\t') {
+							i++
+						}
+						if i < n && (expr[i] == '[' || expr[i] == '(') {
+							allowStack[len(allowStack)-1].delimChar = expr[i]
+							out.WriteByte(expr[i])
+							i++
+						}
+						continue
+					}
+					lrBlockDepth++
+					out.WriteString(cmd)
+					continue
+				}
+				if braceDepth == 0 && envDepth == 0 && cmd == `\right` {
+					if dropLR[start] {
+						if len(allowStack) > 0 && allowStack[len(allowStack)-1].isLR {
+							allowStack = allowStack[:len(allowStack)-1]
+						}
+						for i < n && (expr[i] == ' ' || expr[i] == '\t') {
+							i++
+						}
+						if i < n && (expr[i] == ']' || expr[i] == ')') {
+							out.WriteByte(expr[i])
+							i++
+						}
+						continue
+					}
+					if lrBlockDepth > 0 {
+						lrBlockDepth--
+					}
+					out.WriteString(cmd)
+					continue
 				}
 				out.WriteString(cmd)
-				switch cmd {
-				case `\text`, `\mbox`, `\textrm`, `\textbf`, `\textit`, `\texttt`, `\textsf`, `\operatorname`:
-					for i < n && (expr[i] == ' ' || expr[i] == '\t') {
-						out.WriteByte(expr[i])
-						i++
-					}
-					if i < n && expr[i] == '{' {
-						d := 0
-						for i < n {
-							c := expr[i]
-							if c == '\\' && i+1 < n {
-								out.WriteByte(c)
-								out.WriteByte(expr[i+1])
-								i += 2
-								continue
-							}
-							if c == '{' {
-								d++
-							} else if c == '}' {
-								d--
-							}
-							out.WriteByte(c)
-							i++
-							if d == 0 {
-								break
-							}
-						}
-					}
-				}
 				continue
 			}
 			if i+1 < n {
@@ -611,15 +838,33 @@ func insertInlineMathBreakPoints(expr string) string {
 			if braceDepth > 0 {
 				braceDepth--
 			}
-		case '(', '[':
-			parenDepth++
-		case ')', ']':
-			if parenDepth > 0 {
-				parenDepth--
+		case '[', '(':
+			if braceDepth == 0 && envDepth == 0 && lrBlockDepth == 0 {
+				allowStack = append(allowStack, struct {
+					delimChar byte
+					isLR      bool
+					allow     bool
+				}{delimChar: ch, isLR: false, allow: allowOpen[i]})
+			}
+		case ']', ')':
+			if braceDepth == 0 && envDepth == 0 && lrBlockDepth == 0 && len(allowStack) > 0 {
+				want := byte('[')
+				if ch == ')' {
+					want = '('
+				}
+				for k := len(allowStack) - 1; k >= 0; k-- {
+					if !allowStack[k].isLR && allowStack[k].delimChar == want {
+						allowStack = allowStack[:k]
+						break
+					}
+					if allowStack[k].isLR {
+						break
+					}
+				}
 			}
 		}
 
-		if braceDepth == 0 && parenDepth == 0 && lrDepth == 0 && envDepth == 0 {
+		if braceDepth == 0 && envDepth == 0 && lrBlockDepth == 0 && inBreakableGroup() {
 			if ch == ';' || (ch == ',' && i+1 < n && (expr[i+1] == ' ' || expr[i+1] == '\t')) {
 				rest := strings.TrimLeft(expr[i+1:], " \t")
 				out.WriteByte(ch)
